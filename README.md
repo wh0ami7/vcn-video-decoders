@@ -58,6 +58,17 @@ dB against the reference, under 5 ms a 1280x720 frame, 90 frames through `avconv
 default and not in the installer, the DMG or the loader list; how to install it by hand:
 `vcnjpegkext/README.md`.
 
+## DaVinci Resolve: VP9 in WebM and Matroska (optional, not in the app)
+
+Resolve sends a VP9 clip to VideoToolbox only when it carries a `vpcC` record, which WebM and
+Matroska files never do, so those clips used its bundled software decoder. `vcnresolve/`
+builds `vcnresolve.dylib`, which replaces Resolve's VP9 decoder-choice function for such a
+clip (it reads the profile and bit depth from the file's first VP9 frame), and
+`vcnresolve/install.sh`, which adds a weak load command for it to Resolve's Intel slice and
+signs Resolve again ad hoc. Profiles 1 and 3, 12-bit streams and Resolve builds it does not
+know keep Resolve's own decoder. Checked in RyzenStatus with Resolve Studio 21.2.0 on Tahoe
+26.7.3. Details: `vcnresolve/README.md`.
+
 ## Decoders 0.3.6
 
 - A frame the video engine cannot decode bit-exactly is refused, and so is everything predicted from it. Found with

@@ -32,6 +32,10 @@ programs are built with the address and undefined-behaviour sanitizers.
 | `enginetest.sh` | `installer/engine.sh` against a made-up system volume, its snapshots and stand-ins for diskutil, mount, bless and the rest (no root, the real volume is never touched): install and uninstall leave the Mac booting a new snapshot that holds what was asked, a volume that is not the system the Mac boots next is refused, a bad bless is undone; install links both bundles from `System/Volumes/macOS/System/Library/Video/Plug-Ins` (for apps that also encode) and leaves the links out beside something not ours, uninstall takes them away |
 | `check_lists.sh` | Only the build the VCNJpeg kext's table was made from (`vcnjpegkext/kext/hwlibs_expect.hpp`) may have `"jpeg"` other than `false`. `installer/validated-builds.json` names the same drivers as `kValidatedDrivers` in `vcnav1/vcnav1.c`, `vcnvp9/vcnvp9.c` and `vcnlegacy/vcnlegacy.c` (the `"legacy"` column): a build marked usable must be in the C lists, a driver in the C lists must be marked usable, and one driver may not be usable for one build and `false` for another |
 
+`vcnresolve/tests/run.sh [ffmpeg]` tests the DaVinci Resolve part: its Matroska/VP9 reader
+(built-in cases, and files made with ffmpeg when it has libvpx-vp9), `loadcmd` on a universal
+program, and `vcnresolve/install.sh` on a made-up Resolve in a temporary folder (no root).
+
 The VCNJpeg kext has its own host tests: `KEXT_SDK=<folder> vcnjpegkext/build.sh tests`, then
 `vcnjpegkext/tests/run.sh` (its commands, the door, when the block is powered; with `KDK=` and
 `MESA_DIR=` also against Apple's and Mesa's own code). See `vcnjpegkext/README.md`.
