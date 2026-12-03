@@ -35,6 +35,16 @@ decode messages and submit them through the driver, then hand the frames back to
 VP9 is not in Apple's driver at all. `vcnvp9` builds the VCN VP9 messages itself, following the
 same layout as Mesa's `ac_vcn_dec.h`.
 
+## MPEG-2, VC-1 and MPEG-4 (not in the installer)
+
+Three more plug-ins: MPEG-2, VC-1 (and WMV3) and MPEG-4 part 2, on the same VCN firmware
+Apple ships. On an RX 6800 XT with 26.7.3, installed in `/System/Library/Video/Plug-Ins` and
+picked by VideoToolbox: VC-1 decodes bit-exact against FFmpeg (field-interlaced frames
+too), MPEG-2 within 3 per pixel (58.8-65 dB), MPEG-4 I/P frames within 3 (59-67 dB).
+MPEG-4 B-VOPs do not decode and are refused before the GPU, and so are MPEG-2 field
+pictures. The installer, the DMG and the loader list do not include them yet. Details and
+test tools: `vcnlegacy/README.md`.
+
 ## Decoders 0.3.6
 
 - A frame the video engine cannot decode bit-exactly is refused, and so is everything predicted from it. Found with
@@ -170,6 +180,9 @@ Details, limits and the command-line install are in `vcnencodefix/README.md`. Ve
 | `vcnvp9/` | VP9 core: parser, VCN messages, IVF/WebM readers. `decode_vp9` test tool |
 | `vtav1/` | `AV1VCNDecoder.bundle`, the VideoToolbox plug-in for `av01`. `vtav1test` drives it through the public VT API |
 | `vtvp9/` | `VP9VCNDecoder.bundle`, the VideoToolbox plug-in for `vp09`. `vtvp9test` drives it through the public VT API |
+| `vcnlegacy/` | MPEG-2, VC-1 and MPEG-4: the shared session and VideoToolbox side, `decode_legacy` and `vtlegacytest`. See its README |
+| `vcnmpeg2/`, `vcnvc1/`, `vcnmpeg4/` | Each codec's parser and codec layer |
+| `vtmpeg2/`, `vtvc1/`, `vtmpeg4/` | `MPEG2VCNDecoder.bundle`, `VC1VCNDecoder.bundle`, `MPEG4VCNDecoder.bundle` (not in the installer) |
 | `installer/` | The graphical installer app and its shell engine. See `installer/README.md` |
 | `vcnencodefix/` | The optional encoding fix (VCNEncodeFix): kext, service, scripts, tests. `prebuilt/` holds the built package the installer embeds |
 | `vcnvtkext/` | VCNVTLoader: Lilu kext that lets Safari load the plug-ins when AMFIPass or the boot-arg don't. Optional, see its README |
@@ -196,6 +209,8 @@ Each script writes the bundle to its own `build/` folder. The installer packages
 
 Test tools: `vcnav1/build.sh` builds `decode_ivf`, `vtav1test`, `probe_ctx` and `tools/driveruuid`,
 `vcnvp9/build.sh` builds `decode_vp9` and `vp9dump`, and `vtvp9/build.sh` also builds `vtvp9test`.
+`vtmpeg2/build.sh`, `vtvc1/build.sh` and `vtmpeg4/build.sh` build the MPEG-2, VC-1 and MPEG-4
+plug-ins, and `vcnlegacy/build.sh` builds `decode_legacy`, `vtlegacytest` and `vc1info`.
 A missing or unreadable reference, a frame missing from the output, a frame past the end of the
 reference and a damaged container are failures in `decode_ivf`, `decode_vp9`, `vtav1test` and
 `vtvp9test`. `tests/README.md` lists which of them can hang the GPU.
