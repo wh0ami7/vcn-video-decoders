@@ -25,8 +25,8 @@ xcrun clang "${TFLAGS[@]}" -I../vcnav1 -I../vcnvp9 -I../vcncommon colortest.c \
   ../vcnav1/av1parse.c ../vcnvp9/vp9parse.c -framework CoreFoundation \
   -framework CoreMedia -framework CoreVideo -o "${B}/colortest"
 # The plug-ins' VideoToolbox side, with a stand-in for the decoder session.
-for c in av1 vp9; do
-  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcncommon plugintest.c \
+for c in av1 vp9 jpeg; do
+  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcncommon -I../vcnjpeg plugintest.c \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
     -framework VideoToolbox -o "${B}/plugintest-${c}"
 done
@@ -87,6 +87,10 @@ for c in av1 vp9; do
     ../vcncommon/vcnsession.c -framework CoreFoundation -framework CoreVideo \
     -framework IOKit -framework IOSurface -o "${B}/sessiontest-${c}"
 done
+# The JPEG plug-in's preparer and session against a made-up kext.
+xcrun clang "${TFLAGS[@]}" -I../vcnjpeg jpegtest.c ../vcnjpeg/vcnjpeg.c \
+  ../vcnjpeg/jpegprep.c -framework CoreFoundation -framework CoreVideo \
+  -framework CoreGraphics -framework ImageIO -framework IOKit -o "${B}/jpegtest"
 # The loader kext's decisions (vcnvtkext/allow_logic.hpp), in a normal program.
 xcrun clang++ -std=c++17 "${TFLAGS[@]}" -I../vcnvtkext loadertest.cpp \
   -o "${B}/loadertest"

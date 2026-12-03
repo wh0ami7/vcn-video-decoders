@@ -45,6 +45,19 @@ MPEG-4 B-VOPs do not decode and are refused before the GPU, and so are MPEG-2 fi
 pictures. The installer, the DMG and the loader list do not include them yet. Details and
 test tools: `vcnlegacy/README.md`.
 
+## JPEG and Motion JPEG (not in the installer)
+
+A JPEG decoder on the JPEG block of the VCN, which Apple's driver carries but never starts:
+`VCNJpeg.kext` (`vcnjpegkext/`) creates the block's queue and buffers and powers it only while
+pictures arrive, and the VideoToolbox plug-in `JPEGVCNDecoder.bundle` (`vtjpeg/`, `vcnjpeg/`)
+hands it `jpeg` and `dmb1` pictures (Motion JPEG: webcam recordings, some cameras' clips).
+Baseline 4:2:0 and 4:2:2; anything else goes to Apple's software decoder. macOS 26.7.3
+(25G342) only: the kext checks the exact HWLibs and AMDRadeonX6000 it was made from and stays
+off on any other build. Run on an RX 6800 XT with 26.7.3: four VideoToolbox cases at 74 to 75
+dB against the reference, under 5 ms a 1280x720 frame, 90 frames through `avconvert`. Off by
+default and not in the installer, the DMG or the loader list; how to install it by hand:
+`vcnjpegkext/README.md`.
+
 ## Decoders 0.3.6
 
 - A frame the video engine cannot decode bit-exactly is refused, and so is everything predicted from it. Found with

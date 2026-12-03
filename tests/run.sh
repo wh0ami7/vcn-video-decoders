@@ -65,12 +65,17 @@ colors() {
 check "the pictures' colour: stream and container colour, HDR metadata, attachments" colors
 plugins() {
   local c
-  for c in av1 vp9 mpeg2 vc1 mpeg4; do
+  for c in av1 vp9 jpeg mpeg2 vc1 mpeg4; do
     "${B}/plugintest-${c}" > "${B}/plugintest-${c}.txt" ||
       { cat "${B}/plugintest-${c}.txt"; return 1; }
   done
 }
 check "the plug-ins' VideoToolbox side, with a stand-in decoder" plugins
+jpeg_session() {
+  "${B}/jpegtest" > "${B}/jpegtest.txt" ||
+    { grep -v ^PASS "${B}/jpegtest.txt"; return 1; }
+}
+check "the JPEG plug-in's preparer and session, against a made-up kext" jpeg_session
 legacyparse() {
   "${B}/legacyparse" > "${B}/legacyparse.txt" ||
     { cat "${B}/legacyparse.txt"; return 1; }

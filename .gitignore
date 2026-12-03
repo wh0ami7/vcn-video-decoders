@@ -31,6 +31,8 @@ build/
 /vcnlegacy/decode_legacy
 /vcnlegacy/vtlegacytest
 /vcnlegacy/vc1info
+/vtjpeg/vtjpegtest
+/vtjpeg/mkmjpeg422
 /tools/driveruuid
 /tools/vtchurn
 /tools/vtdiag
