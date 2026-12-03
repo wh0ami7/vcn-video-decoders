@@ -76,7 +76,7 @@ preflight() {
   if [[ "$hit" == "true" ]]; then
     add_check enc-build "macOS build validated for encoding" ok "$name ($build)"
   else
-    add_check enc-build "macOS build validated for encoding" fail "build $build is not validated for the encoding fix (only Sequoia 15.8.2 and 15.8.3, and Tahoe 26.7.3, so far). Both halves would stay off."
+    add_check enc-build "macOS build validated for encoding" fail "build $build is not validated for the encoding fix (only Sequoia 15.8.2 and 15.8.3, and Tahoe 26.7.3 and 26.7.4, so far). Both halves would stay off."
     CAN_INSTALL=0
   fi
 

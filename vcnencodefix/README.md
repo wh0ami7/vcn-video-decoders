@@ -60,13 +60,13 @@ Measured on an RX 6800 XT (26.7.3), 1080p Main10: PSNR Y 57.4, U 54.9, V 57.3 dB
 ## Requirements
 
 - A Navi 21 GPU (device ID 0x73A0-0x73AF or 0x73BF). Only an RX 6800 XT has been tested.
-- macOS **14.8.9 (23J631)**, **15.8.2 (24H232)**, **15.8.3 (24H241)** or **26.7.3 (25G342)**. Only 26.7.3 has been run
+- macOS **14.8.9 (23J631)**, **15.8.2 (24H232)**, **15.8.3 (24H241)**, **26.7.3 (25G342)** or **26.7.4 (25G422)**. Only 26.7.3 has been run
   on a GPU; the others were checked in IDA (same code and offsets) and with the CPU test of the wide patch. Every part
   checks the exact build of the Apple file it changes and stays off on any other build, so a macOS update cannot break
   anything; it only switches the fix off until a new version supports it. The cc fix knows the VideoProcessing of
   **15.8.2** and **26.7.2/26.7.3** only; on 14.8.9 and 15.8.3 it stays off (`status` prints the build it found).
-  The hevc10 fix knows the AMDRadeonVADriver2 of **26.7.3** and **15.8.2/15.8.3** (same binary) and stays off on
-  the others the same way.
+  The hevc10 fix knows the AMDRadeonVADriver2 of **26.7.3**, **26.7.4** (same code) and **15.8.2/15.8.3** (same binary)
+  and stays off on the others the same way. 26.7.4 was checked from its installer only, not run on a card.
 - OpenCore with **Lilu 1.7.0 or newer** (for the kext).
 - For the service: **SIP Debugging Restrictions** off (bit `0x4`, `CSR_ALLOW_TASK_FOR_PID`,
   in `csr-active-config`). The service patches Apple's encoder process (and the video-call processes) the way a debugger

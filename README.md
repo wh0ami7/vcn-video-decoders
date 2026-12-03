@@ -15,7 +15,7 @@ Made by [DrogaBox](https://github.com/DrogaBox) & [Izzy](https://github.com/wh0a
 
 AMD Navi 21 GPU: RX 6800, 6800 XT, 6900 XT or 6950 XT. Other cards are untested.
 
-OpenCore hackintosh on one of the validated builds: Sequoia 15.8.2 (24H232) or 15.8.3 (24H241), Tahoe 26.7.1 (25G241), 26.7.2 (25G332) or 26.7.3 (25G342). Other builds are blocked by default, because an unchecked driver can hang the GPU.
+OpenCore hackintosh on one of the validated builds: Sequoia 15.8.2 (24H232) or 15.8.3 (24H241), Tahoe 26.7.1 (25G241), 26.7.2 (25G332), 26.7.3 (25G342) or 26.7.4 (25G422). Other builds are blocked by default, because an unchecked driver can hang the GPU.
 
 On Sequoia the VP9 decoder has been run on one GPU so far (RX 6900 XT, 15.8.2). On 15.8.3, which ships the same driver binary, run the VP9 check once (see "Validating a new macOS build") and report the result.
 
@@ -140,7 +140,7 @@ of a `DYLD_INSERT_LIBRARIES` library (details in `vcnencodefix/README.md`). That
 
 It is separate from the decoders: the installer shows it in its own collapsed section, with its own checks
 (including an "Access to the encoder process" line) and Install/Remove buttons, and installs nothing unless asked.
-It is enabled on Sequoia 15.8.2 (24H232) and 15.8.3 (24H241) and Tahoe 26.7.3 (25G342)
+It is enabled on Sequoia 15.8.2 (24H232) and 15.8.3 (24H241) and Tahoe 26.7.3 (25G342) and 26.7.4 (25G422)
 (`"encode": true` in `installer/validated-builds.json`).
 
 Requirements and behaviour that matter in 1.2.x:
