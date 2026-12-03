@@ -25,6 +25,38 @@ for c in av1 vp9; do
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
     -framework VideoToolbox -o "${B}/plugintest-${c}"
 done
+for c in mpeg2 vc1 mpeg4; do
+  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcnlegacy plugintest.c \
+    -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
+    -framework VideoToolbox -o "${B}/plugintest-${c}"
+done
+# The MPEG-2, VC-1 and MPEG-4 parsers and the messages built from them, with
+# made-up streams and the bytes Mesa sent to the same card on Linux.
+LEGACY_INC=(-I../vcncommon -I../vcnlegacy -I../vcnmpeg2 -I../vcnvc1
+  -I../vcnmpeg4)
+xcrun clang "${TFLAGS[@]}" "${LEGACY_INC[@]}" legacyparse.c \
+  ../vcnmpeg2/mpeg2parse.c ../vcnmpeg2/vcnmpeg2.c ../vcnvc1/vc1parse.c \
+  ../vcnvc1/vcnvc1.c ../vcnmpeg4/mpeg4parse.c ../vcnmpeg4/vcnmpeg4.c \
+  ../vcnlegacy/vcnlegacy.c ../vcncommon/vcndriver.c ../vcncommon/vcnsession.c \
+  -framework CoreFoundation -framework CoreVideo -framework IOKit \
+  -framework IOSurface -o "${B}/legacyparse"
+# The MPEG-2 and VC-1 codec layers on a stand-in for the session: what each
+# stream sends to the firmware and which picture comes back.
+xcrun clang "${TFLAGS[@]}" "${LEGACY_INC[@]}" layertest.c \
+  ../vcnmpeg2/mpeg2parse.c ../vcnmpeg2/vcnmpeg2.c ../vcnvc1/vc1parse.c \
+  ../vcnvc1/vcnvc1.c -framework CoreFoundation -framework CoreVideo \
+  -o "${B}/layertest"
+# Which decoder VideoToolbox gives an MPEG-4 stream: the MPEG-4 plug-in (on a
+# stand-in session) next to Apple's AppleMP4V. The linker warns that pointers
+# in kBaseClass and kDecoderClass are not aligned (CoreMedia packs CMBaseClass
+# to 4 bytes); those lines are left out, anything else is shown.
+xcrun clang "${TFLAGS[@]}" "${LEGACY_INC[@]}" legacypick.c \
+  ../vcnmpeg4/vcnmpeg4.c ../vcnmpeg4/mpeg4parse.c -framework CoreFoundation \
+  -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+  -o "${B}/legacypick" 2> "${B}/legacypick-build.txt" ||
+  { cat "${B}/legacypick-build.txt" >&2; exit 1; }
+LD_NOISE="pointer not aligned in '_k(Base|Decoder)Class'|disabling chained fixups"
+grep -v -E "${LD_NOISE}" "${B}/legacypick-build.txt" >&2 || true
 xcrun clang "${TFLAGS[@]}" -I../vcncommon acceltest.c ../vcncommon/vcndriver.c \
   -framework CoreFoundation -framework IOKit -o "${B}/acceltest"
 xcrun clang "${TFLAGS[@]}" -I../vcncommon waittest.c ../vcncommon/vcnsession.c \

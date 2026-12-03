@@ -60,12 +60,30 @@ vp9state() {
 check "a refused VP9 header leaves the parser consistent" vp9state
 plugins() {
   local c
-  for c in av1 vp9; do
+  for c in av1 vp9 mpeg2 vc1 mpeg4; do
     "${B}/plugintest-${c}" > "${B}/plugintest-${c}.txt" ||
       { cat "${B}/plugintest-${c}.txt"; return 1; }
   done
 }
 check "the plug-ins' VideoToolbox side, with a stand-in decoder" plugins
+legacyparse() {
+  "${B}/legacyparse" > "${B}/legacyparse.txt" ||
+    { cat "${B}/legacyparse.txt"; return 1; }
+}
+check "the MPEG-2, VC-1 and MPEG-4 parsers and messages, with made-up and \
+damaged streams" legacyparse
+layers() {
+  "${B}/layertest" > "${B}/layertest.txt" ||
+    { cat "${B}/layertest.txt"; return 1; }
+}
+check "the MPEG-2 and VC-1 codec layers send the firmware only what it decodes" \
+  layers
+pick() {
+  "${B}/legacypick" > "${B}/legacypick.txt" ||
+    { cat "${B}/legacypick.txt"; return 1; }
+}
+check "VideoToolbox gives our MPEG-4 plug-in the streams it takes, and Apple's \
+the rest" pick
 
 lists() {
   ./check_lists.sh > "${B}/check_lists.txt" ||
