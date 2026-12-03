@@ -81,7 +81,7 @@ layers() {
   "${B}/layertest" > "${B}/layertest.txt" ||
     { cat "${B}/layertest.txt"; return 1; }
 }
-check "the MPEG-2 and VC-1 codec layers send the firmware only what it decodes" \
+check "the MPEG-2, VC-1 and MPEG-4 codec layers send the firmware only what it decodes" \
   layers
 pick() {
   "${B}/legacypick" > "${B}/legacypick.txt" ||

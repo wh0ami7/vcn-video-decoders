@@ -45,12 +45,12 @@ xcrun clang "${TFLAGS[@]}" "${LEGACY_INC[@]}" legacyparse.c \
   ../vcnlegacy/vcnlegacy.c ../vcncommon/vcndriver.c ../vcncommon/vcnsession.c \
   -framework CoreFoundation -framework CoreVideo -framework IOKit \
   -framework IOSurface -o "${B}/legacyparse"
-# The MPEG-2 and VC-1 codec layers on a stand-in for the session: what each
-# stream sends to the firmware and which picture comes back.
+# The MPEG-2, VC-1 and MPEG-4 codec layers on a stand-in for the session: what
+# each stream sends to the firmware and which picture comes back.
 xcrun clang "${TFLAGS[@]}" "${LEGACY_INC[@]}" layertest.c \
   ../vcnmpeg2/mpeg2parse.c ../vcnmpeg2/vcnmpeg2.c ../vcnvc1/vc1parse.c \
-  ../vcnvc1/vcnvc1.c -framework CoreFoundation -framework CoreVideo \
-  -o "${B}/layertest"
+  ../vcnvc1/vcnvc1.c ../vcnmpeg4/mpeg4parse.c ../vcnmpeg4/vcnmpeg4.c \
+  -framework CoreFoundation -framework CoreVideo -o "${B}/layertest"
 # Which decoder VideoToolbox gives an MPEG-4 stream: the MPEG-4 plug-in (on a
 # stand-in session) next to Apple's AppleMP4V. The linker warns that pointers
 # in kBaseClass and kDecoderClass are not aligned (CoreMedia packs CMBaseClass

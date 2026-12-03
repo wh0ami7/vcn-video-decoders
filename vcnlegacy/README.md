@@ -104,7 +104,14 @@ So the MPEG-4 plug-in refuses B-VOPs before anything reaches the GPU:
   (`tests/legacypick.c` checks this);
 - a B-VOP that still arrives fails the frame, and nothing is sent.
 
-`VCNMPEG4_ALLOW_B=1` lifts both, for experiments only: each B-VOP can hang the engine.
+`VCNMPEG4_ALLOW_B=1` lifts both, for experiments only: each B-VOP can hang the engine. A
+B-VOP whose TRD is 0 is never sent, not even then (direct mode divides by it): it fails as a
+missing reference.
+
+The VOL block and the decode block carry the size aligned to 16, as Mesa's
+`radeon_create_decoder` does for MPEG-4 (1920x1080 goes out as 1920x1088); the pictures keep
+the real size. The quantiser matrices always go in stream order (the transposed zigzag order
+gave 23-27 dB on MPEG-2).
 
 **MPEG-2 field pictures.** With a stream of them (`mkfield.py`) the luma of both fields
 comes out right, but the firmware writes the chroma of each field as zeros, also with the
@@ -166,7 +173,7 @@ ffmpeg -i clip.m2v -f rawvideo -pix_fmt nv12 ref.nv12
   ```
 - Switches for experiments (`decode_legacy` documents them): `VCNMPEG2_INDEX`,
   `VCNMPEG2_MATRIX`, `VCNMPEG2_FIELD`, `VCNMPEG2_ALLOW_FIELDS`, `VCNMPEG4_INDEX`,
-  `VCNMPEG4_BLOCK`, `VCNMPEG4_MATRIX`, `VCNMPEG4_ALLOW_B`, `VCNLEGACY_DB_HEIGHT`,
+  `VCNMPEG4_BLOCK`, `VCNMPEG4_CUT`, `VCNMPEG4_ALLOW_B`, `VCNLEGACY_DB_HEIGHT`,
   `VCNLEGACY_CLEAR_DPB`, `VCNLEGACY_FIELD_LAYOUT`, `VCNLEGACY_BOTTOM`, `VCNLEGACY_FILL`
   (with `VCNLEGACY_DEBUG=1`: which parts of the target the firmware wrote), and
   `VCNLEGACY_TIMEOUT_MS` (the time limit of one command, 1000 ms by default).
