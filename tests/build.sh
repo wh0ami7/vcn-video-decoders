@@ -64,8 +64,21 @@ LD_NOISE="pointer not aligned in '_k(Base|Decoder)Class'|disabling chained fixup
 grep -v -E "${LD_NOISE}" "${B}/legacypick-build.txt" >&2 || true
 xcrun clang "${TFLAGS[@]}" -I../vcncommon acceltest.c ../vcncommon/vcndriver.c \
   -framework CoreFoundation -framework IOKit -o "${B}/acceltest"
+# vcndriver.c for vcn_sleep_mark, which vcnsession.c reads when a session opens
+# or closes.
 xcrun clang "${TFLAGS[@]}" -I../vcncommon waittest.c ../vcncommon/vcnsession.c \
-  -framework CoreFoundation -framework IOKit -o "${B}/waittest"
+  ../vcncommon/vcndriver.c -framework CoreFoundation -framework IOKit \
+  -o "${B}/waittest"
+# Two plug-ins in one process, each with its own copy of the session code
+# (stalelib.c built twice), and a made-up sleep: one's session from before the
+# sleep stops the other's new one.
+for l in a b; do
+  xcrun clang "${TFLAGS[@]}" -dynamiclib -fvisibility=hidden -I../vcncommon \
+    stalelib.c ../vcncommon/vcnsession.c -framework CoreFoundation \
+    -framework IOKit -install_name @rpath/libstale-${l}.dylib \
+    -o "${B}/libstale-${l}.dylib"
+done
+xcrun clang "${TFLAGS[@]}" -I../vcncommon staletest.c -o "${B}/staletest"
 # The decoder sessions against a made-up driver: sessiontest.c stands in for
 # vcncommon/vcndriver.c.
 for c in av1 vp9; do

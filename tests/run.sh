@@ -98,6 +98,11 @@ check "installer/validated-builds.json agrees with the decoders' driver lists" \
   lists
 check "only AMD's accelerator is taken" "${B}/acceltest"
 check "a decode command that never finishes times out" "${B}/waittest"
+stale() {
+  "${B}/staletest" "${B}"/libstale-{a,b}.dylib > "${B}/staletest.txt" ||
+    { cat "${B}/staletest.txt"; return 1; }
+}
+check "two plug-ins of one process: a session from before a sleep stops new ones until it closes" stale
 check "the loader kext lets through only the listed plug-ins" "${B}/loadertest"
 sessions() {
   "${B}/sessiontest-av1" media/av1/av1-1-b8-01-size-16x16.ivf \

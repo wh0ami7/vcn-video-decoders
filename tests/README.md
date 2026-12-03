@@ -23,8 +23,9 @@ programs are built with the address and undefined-behaviour sanitizers.
 | `legacyparse` | The MPEG-2, VC-1 and MPEG-4 parsers and the messages built from them: made-up streams come out as the right pictures, MPEG-1 and 4:2:2 are refused, the MPEG-2 and VC-1 codec blocks and the decode message equal, byte for byte, what Mesa sent to the same card on Linux; every prefix of every stream and thousands of damaged copies parse without reading outside the buffer |
 | `layertest` | The MPEG-2, VC-1 and MPEG-4 codec layers on a stand-in session: MPEG-4 B-VOPs are refused (also one with TRD 0 when B-VOPs are allowed), the session size is aligned to 16; a VC-1 skipped frame sends nothing and shows the reference again; MPEG-2 field pictures are refused before any command, and with `VCNMPEG2_ALLOW_FIELDS=1` the two field pictures of a frame become one picture with two commands, numbered as `VCNMPEG2_FIELD` says |
 | `legacypick` | Which decoder VideoToolbox gives an MPEG-4 stream, with the MPEG-4 plug-in registered as an installed copy is (on a stand-in session): Simple profile goes to ours; a stream whose VOL allows B-VOPs is refused by ours at session start and VideoToolbox goes on to Apple's AppleMP4V, which refuses it too; with ours unable to start, a Simple stream goes to AppleMP4V |
+| `staletest` | Two plug-ins in one process (`stalelib.c` built twice, each with its own copy of `vcncommon/vcnsession.c`) and a made-up sleep: a session one of them opened before the sleep stops new sessions in the other until it is closed |
 | `waittest` | The wait for one decode command (`vcn_wait_command`) against a made-up driver: done, firmware error, driver error, and a command that never finishes, which must time out |
-| `sessiontest-av1`, `sessiontest-vp9` | Both decoder sessions against a made-up driver: everything is released once and in Apple's order (DeleteContexts, FreeBitstreamBufferPool, DeleteDriver, AVD_DestroyAVDAccelerator, the service), also after each failed create step, after a stuck command and on a driver without the destroy export. With a second clip: a hidden frame sent alone keeps its picture for the plug-in, and a frame whose reference was never decoded is a reference failure |
+| `sessiontest-av1`, `sessiontest-vp9` | Both decoder sessions against a made-up driver: everything is released once and in Apple's order (DeleteContexts, FreeBitstreamBufferPool, DeleteDriver, AVD_DestroyAVDAccelerator, the service), also after each failed create step, after a stuck command and on a driver without the destroy export. With a second clip: a hidden frame sent alone keeps its picture for the plug-in, and a frame whose reference was never decoded is a reference failure. A made-up system sleep: a session from before it sends nothing more, closes without the driver's own teardown (only the accelerator, in the background), and a new session waits until it is closed |
 | `mutants.sh` | `sessiontest-vp9` fails on each of three damaged copies of `vcnvp9.c`: the 2x-smaller-reference check removed, the emptying of a failed frame's slots removed, and the check made to refuse a 2x reference |
 | `check_lists.sh` | `installer/validated-builds.json` names the same drivers as `kValidatedDrivers` in `vcnav1/vcnav1.c`, `vcnvp9/vcnvp9.c` and `vcnlegacy/vcnlegacy.c` (the `"legacy"` column): a build marked usable must be in the C lists, a driver in the C lists must be marked usable, and one driver may not be usable for one build and `false` for another |
 
@@ -48,7 +49,10 @@ the video block can hang the GPU and the Mac then has to be reset.
 | `tools/driveruuid` | `vcnav1/build.sh` | no: it only loads the driver's code to read its UUID | nothing |
 | `tools/dryrun.py`, `tools/dryrun_vp9.py` | lldb scripts | the driver's own session setup goes out; our commands are stopped before the kernel | the scripts arm the program themselves |
 
-`vtav1test` and `vtvp9test` take `-attach`: it prints the colour attachments of
+`vtav1test` and `vtvp9test` take `-loop N` (the file N times in one session, a line
+with the time after each pass) and `-renew` (a new session for every pass, in the
+same process); with `-pace 30` across `pmset sleepnow` they make the sleep test.
+They also take `-attach`: it prints the colour attachments of
 the first picture (pixel format, primaries, transfer function, matrix, mastering
 display, light level) and again whenever they change. `vtvp9test -color P,T,M`
 gives the format description the colour a container would (the vpcC record and
