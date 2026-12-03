@@ -102,7 +102,7 @@ stale() {
   "${B}/staletest" "${B}"/libstale-{a,b}.dylib > "${B}/staletest.txt" ||
     { cat "${B}/staletest.txt"; return 1; }
 }
-check "two plug-ins of one process: a session from before a sleep stops new ones until it closes" stale
+check "two plug-ins of one process: a session from before a sleep is seen, new ones open anyway" stale
 check "the loader kext lets through only the listed plug-ins" "${B}/loadertest"
 sessions() {
   "${B}/sessiontest-av1" media/av1/av1-1-b8-01-size-16x16.ivf \
@@ -116,7 +116,8 @@ sessions() {
         grep -v ^PASS; return 1; }
 }
 check "decoder sessions release the driver once, also after failures and a \
-stuck GPU; hidden frames keep their picture; a VP9 reference more than 2x \
+stuck GPU; a sleep: decode on, rebuild at a key frame; hidden frames keep their \
+picture; a VP9 reference more than 2x \
 smaller is refused and a failed frame empties its slots (made-up driver)" sessions
 check "sessiontest notices when those VP9 rules are broken (3 damaged builds)" ./mutants.sh
 check "the installer engine refuses a volume that is not the running system, checks the snapshot it blesses and puts the root back when it is wrong (made-up volume)" ./enginetest.sh
