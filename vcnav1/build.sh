@@ -16,7 +16,7 @@ CF=(-arch x86_64 -O1 -g -mmacosx-version-min=13.0 -Wall -Wextra -Wno-unused-para
 clang "${CF[@]}" -DVCN_DRYRUN_TOOLS -I../vcncommon av1parse.c vcnav1.c \
   ../vcncommon/vcndriver.c ../vcncommon/vcnsession.c decode_ivf.c \
   -framework IOKit -framework IOSurface -framework CoreFoundation -framework CoreVideo -o decode_ivf
-clang "${CF[@]}" -I. ../vtav1/vtav1test.c av1parse.c \
+clang "${CF[@]}" -I. -I../vcncommon ../vtav1/vtav1test.c av1parse.c \
   -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -o ../vtav1/vtav1test
 clang "${CF[@]}" -I../vcncommon probe_ctx.c ../vcncommon/vcndriver.c \
   -framework CoreFoundation -framework IOKit -o probe_ctx

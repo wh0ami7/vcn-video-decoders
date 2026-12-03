@@ -17,6 +17,7 @@ programs are built with the address and undefined-behaviour sanitizers.
 | `acceltest` | The rule that picks the accelerator handed to AMD's driver (only a codec whose name starts with "AMD"), then lists this machine's `IOAccelerator` services and says which one the decoders take. Read-only |
 | `av1state` | A refused AV1 sample or frame header leaves the parser as it was: no frame from a half-written header, reference state restored, tile groups in order |
 | `vp9state` | A refused VP9 frame header restores the parser state it changed (colour config, loop filter deltas, segmentation); a frame with no tile data is refused |
+| `colortest` | The colour of the pictures: the AV1 and VP9 parsers' colour fields, AV1's HDR_MDCV and HDR_CLL metadata OBUs (cut or unknown ones change nothing) and the pixel buffer attachments set from them (`vcncommon/vtcolor.h`): stream colour before container colour for AV1, the other way round for VP9, made-up CoreVideo names count as none, a missing value removes the attachment |
 | `plugintest-av1`, `plugintest-vp9` | Each plug-in's VideoToolbox side, with the decoder session replaced by a stand-in: factory and session start, codec check, shown and dropped frames, a sample of only a hidden frame (its picture, no error), a missing reference (`kVTVideoDecoderReferenceMissingErr`), calls made from inside the output callback, invalidate, finalize from the output callback |
 | `plugintest-mpeg2`, `plugintest-vc1`, `plugintest-mpeg4` | The same checks for the three plug-ins on `vcnlegacy/vtlegacy.h`; they have no hidden frames, so that case is one more shown frame |
 | `legacyparse` | The MPEG-2, VC-1 and MPEG-4 parsers and the messages built from them: made-up streams come out as the right pictures, MPEG-1 and 4:2:2 are refused, the MPEG-2 and VC-1 codec blocks and the decode message equal, byte for byte, what Mesa sent to the same card on Linux; every prefix of every stream and thousands of damaged copies parse without reading outside the buffer |
@@ -46,6 +47,40 @@ the video block can hang the GPU and the Mac then has to be reset.
 | `vcnav1/probe_ctx` | `vcnav1/build.sh` | low: it opens one AV1 context on the first VCN instance and decodes nothing | nothing |
 | `tools/driveruuid` | `vcnav1/build.sh` | no: it only loads the driver's code to read its UUID | nothing |
 | `tools/dryrun.py`, `tools/dryrun_vp9.py` | lldb scripts | the driver's own session setup goes out; our commands are stopped before the kernel | the scripts arm the program themselves |
+
+`vtav1test` and `vtvp9test` take `-attach`: it prints the colour attachments of
+the first picture (pixel format, primaries, transfer function, matrix, mastering
+display, light level) and again whenever they change. `vtvp9test -color P,T,M`
+gives the format description the colour a container would (the vpcC record and
+the colour extensions, H.273 code points; `9,16,9` = BT.2020 PQ), as Safari
+passes a WebM Colour element; `-hdr` adds a typical HDR10 mastering display and
+light level. `vtav1test -sw` decodes in software only.
+
+### HDR test clips
+
+FFmpeg makes the clips. Its libaom wrapper writes the colour of the sequence
+header but no HDR metadata OBUs, so `vcnav1/av1hdr.py` adds an HDR_MDCV and an
+HDR_CLL OBU to every temporal unit with a sequence header (P3 primaries, D65,
+1000 / 0.005 cd/m2, MaxCLL 1000, MaxFALL 400):
+
+```sh
+SP=setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 2 -vf $SP,format=yuv420p10le \
+  -c:v libaom-av1 -cpu-used 8 -row-mt 1 -g 30 -f ivf av1-pq.ivf
+python3 -I vcnav1/av1hdr.py av1-pq.ivf av1-hdr10.ivf
+ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=30 -t 2 -vf $SP,format=yuv420p10le \
+  -c:v libvpx-vp9 -profile:v 2 -deadline realtime -cpu-used 8 -g 30 vp9-hdr10.webm
+vtav1/vtav1test -load vtav1/build/AV1VCNDecoder.bundle av1-hdr10.ivf -n -attach \
+  -id <decoder ID from list>
+vtvp9/vtvp9test -load vtvp9/build/VP9VCNDecoder.bundle vp9-hdr10.webm -n -attach \
+  -color 9,16,9 -hdr -id <decoder ID from list>
+```
+
+The setparams filter matters: without it FFmpeg 9.1 writes the matrix but leaves
+the primaries and the transfer function unspecified. Expected for both clips:
+`x420`, `ITU_R_2020`, `SMPTE_ST_2084_PQ`, `ITU_R_2020`, the 24 mastering display
+bytes `33c286c4 1d4c0bb8 84d03e80 3d134042 00989680 00000032` and the light level
+`03e80190`.
 
 `tools/vtchurn -load vtav1/build/AV1VCNDecoder.bundle av1 clip.ivf -n 50`
 opens 50 sessions in one process and prints the process's Mach ports and IOKit

@@ -19,14 +19,19 @@ xcrun clang "${TFLAGS[@]}" -I../vcnav1 av1state.c ../vcnav1/av1parse.c \
   -o "${B}/av1state"
 xcrun clang "${TFLAGS[@]}" -I../vcnvp9 vp9state.c ../vcnvp9/vp9parse.c \
   -o "${B}/vp9state"
+# The colour of the pictures: the parsers' colour fields, the HDR metadata and
+# the attachments the plug-ins set (vcncommon/vtcolor.h), on a real pixel buffer.
+xcrun clang "${TFLAGS[@]}" -I../vcnav1 -I../vcnvp9 -I../vcncommon colortest.c \
+  ../vcnav1/av1parse.c ../vcnvp9/vp9parse.c -framework CoreFoundation \
+  -framework CoreMedia -framework CoreVideo -o "${B}/colortest"
 # The plug-ins' VideoToolbox side, with a stand-in for the decoder session.
 for c in av1 vp9; do
-  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} plugintest.c \
+  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcncommon plugintest.c \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
     -framework VideoToolbox -o "${B}/plugintest-${c}"
 done
 for c in mpeg2 vc1 mpeg4; do
-  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcnlegacy plugintest.c \
+  xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcncommon -I../vcnlegacy plugintest.c \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
     -framework VideoToolbox -o "${B}/plugintest-${c}"
 done

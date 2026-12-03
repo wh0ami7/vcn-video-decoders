@@ -58,6 +58,11 @@ vp9state() {
     { cat "${B}/vp9state.txt"; return 1; }
 }
 check "a refused VP9 header leaves the parser consistent" vp9state
+colors() {
+  "${B}/colortest" > "${B}/colortest.txt" ||
+    { cat "${B}/colortest.txt"; return 1; }
+}
+check "the pictures' colour: stream and container colour, HDR metadata, attachments" colors
 plugins() {
   local c
   for c in av1 vp9 mpeg2 vc1 mpeg4; do
