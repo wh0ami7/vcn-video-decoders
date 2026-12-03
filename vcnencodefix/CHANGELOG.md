@@ -2,6 +2,11 @@
 
 ## 1.6.0 (not released)
 
+- `install.sh` refuses to install the service, which runs as root from `/usr/local/libexec`, when another user
+  could change that folder or one above it (not root's, writable by group or others, an access control list, or a
+  link). It creates `/usr/local/libexec` itself root-owned, mode 755, and only when `/usr/local` passes the same
+  check.
+
 macOS 26.7.4 (25G422):
 
 - Kext: 26.7.4 added to `kX6000Builds` (`F8070234-57B0-3107-AC79-F3AA1C816072`) and
