@@ -58,7 +58,9 @@ display, light level) and again whenever they change. `vtvp9test -color P,T,M`
 gives the format description the colour a container would (the vpcC record and
 the colour extensions, H.273 code points; `9,16,9` = BT.2020 PQ), as Safari
 passes a WebM Colour element; `-hdr` adds a typical HDR10 mastering display and
-light level. `vtav1test -sw` decodes in software only.
+light level. `vtav1test -sw` decodes in software only. `vtvp9test -dump <dir>` writes
+every picture as `<dir>/f<N>_<W>x<H>.yuv` (tight I420), only with `SVC_TEST_GO=1` in the
+environment, to compare pixels with a reference decoder.
 
 ### HDR test clips
 
