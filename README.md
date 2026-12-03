@@ -69,6 +69,61 @@ signs Resolve again ad hoc. Profiles 1 and 3, 12-bit streams and Resolve builds 
 know keep Resolve's own decoder. Checked in RyzenStatus with Resolve Studio 21.2.0 on Tahoe
 26.7.3. Details: `vcnresolve/README.md`.
 
+## Decoders 0.4.0
+
+Everything since 0.3.6. RyzenStatus ships the same decoder code as its 0.3.7 to 0.3.9 (with
+the review fixes after them); here it is one step, so the numbers do not mean two things.
+
+- **Colour and HDR.** Every AV1 and VP9 picture now carries its colour primaries, transfer
+  function and matrix, plus the mastering display colour volume and content light level when
+  the stream or the container has them. Before, BT.2020 PQ video was shown as untagged video
+  (washed out, no HDR). AV1 takes them from the sequence header first and the container where
+  the header says nothing, and keeps the `HDR_MDCV` and `HDR_CLL` metadata OBUs; VP9 takes the
+  container first, then the bitstream's `color_space` (VP9 has no transfer function of its
+  own). CPU tests only; not checked on a GPU yet.
+- **A system sleep.** Apple's kernel driver keeps a decoder's video context across a sleep
+  but restarts the video engine under it (read in IDA: `setSuspendResumeState(false)` before,
+  `powerUpHW`/`enableContext` after, `saveVCNSession` empty), and nothing tells the program. A
+  user saw glitches and then a hang after waking with a browser's VP9 sessions left open, and a
+  red, broken VP9 picture in Chrome right after a wake. The plug-ins now notice a sleep from
+  the time the Mac spent asleep or the time of its last wake (no notification: the decoder
+  service's sandbox does not allow the power user client). An AV1 or VP9 session from before
+  the sleep keeps decoding and, at its next key frame that refreshes every reference, swaps
+  its driver objects for new ones inside the same decoder: no frame dropped, no error. Only
+  when the old session fails after the wake is it replaced at once, dropping frames up to a
+  key frame (at most 600). A command right after a wake may take up to 15 s instead of 1 s.
+  The old accelerator is closed without the driver's own teardown, on a background queue
+  (that teardown would send the restarted engine a command for a session it no longer has and
+  wait for it forever); what the driver allocated (up to 96 MiB per replacement) stays until
+  the process ends. MPEG-2, VC-1 and MPEG-4 do the same at their next intra picture.
+  Measured on an RX 6800 XT, Tahoe 26.7.3 (132 s asleep): a first try that stopped the old
+  sessions failed every frame after the wake, while 0.3.5, which knew nothing of sleeps, kept
+  decoding them with every frame matching its reference. The rebuild itself is covered by CPU
+  tests only (made-up driver and sleep), not by a real sleep yet.
+- **Review fixes.** The rebuild's failure path closes on the background queue too; the
+  legacy decoders' rebuilds are bounded like AV1 and VP9 (600 dropped frames, then a device
+  failure); AV1 refuses a reference of another bit depth, as VP9 already did; a queued close
+  logs its real reason; a missing `os_log_create` falls back to the default log. Parsers: a
+  refused AV1 sequence header keeps the stored one, and a VP9 frame whose profile does not
+  match the stream's bit depth is refused.
+- **MPEG-4**: a B-VOP whose TRD is 0 is never sent (direct mode divides by it), the size goes
+  to the firmware aligned to 16 as Mesa does (1920x1080 as 1920x1088; the pictures keep the
+  real size), and the quantiser matrices always go in stream order.
+- New, not in the installer: the MPEG-2, VC-1 and MPEG-4 plug-ins and the JPEG plug-in with
+  its kext (see above).
+- macOS 26.7.4 (25G422): its driver has a new UUID with the same code as 26.7.3 (2760 of 2760
+  functions identical), added to every decoder's list and to `installer/validated-builds.json`
+  as `untested-on-gpu`.
+- The installer links both plug-ins from `/System/Volumes/macOS/System/Library/Video/Plug-Ins`
+  as well, so apps that look at the encoders before they decode (DaVinci Resolve) keep them
+  (see `installer/README.md`).
+- `vtav1test` gets `-loop`, `-renew` and `-attach`, `vtvp9test` `-renew`, `-attach`, `-color`,
+  `-hdr` and `-dump` (see `tests/README.md`).
+- All the plug-ins move to 0.4.0. `vcnvtkext/released-builds.txt` lists the plug-ins of
+  release 1.2.0, so a loader built from this tree still accepts them.
+
+Checked with `tests/run.sh` (and the JPEG and Resolve host tests). Not run on a GPU as a whole.
+
 ## Decoders 0.3.6
 
 - A frame the video engine cannot decode bit-exactly is refused, and so is everything predicted from it. Found with
