@@ -28,6 +28,9 @@ build/
 /vcnvp9/vp9dump
 /vtav1/vtav1test
 /vtvp9/vtvp9test
+/vcnlegacy/decode_legacy
+/vcnlegacy/vtlegacytest
+/vcnlegacy/vc1info
 /tools/driveruuid
 /tools/vtchurn
 /tools/vtdiag
