@@ -1,9 +1,9 @@
 // jpegprep.c - see jpegprep.h. The same rewrite as
-// vcnjpegkext/tests/jpeg_normalize.hpp (from the tool the first GPU tests used). On
-// 2026-11-24 both gave the same bytes for six files (photos of 12 and 48 MP, a
-// 640x480 MJPEG frame, the samples of tests/jpegsamples.h); tests/jpegtest.c
-// checks the shape and the picture. This one also takes fill bytes and adds
-// Annex K's tables where the kext's tool refuses.
+// vcnjpegkext/tests/jpeg_normalize.hpp (from the tool the first GPU tests
+// used). On 2026-11-24 both gave the same bytes for six files (photos of 12 and
+// 48 MP, a 640x480 MJPEG frame, the samples of tests/jpegsamples.h);
+// tests/jpegtest.c checks the shape and the picture. This one also takes fill
+// bytes and adds Annex K's tables where the kext's tool refuses.
 #include "jpegprep.h"
 
 #include <stdbool.h>

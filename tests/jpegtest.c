@@ -1,15 +1,14 @@
 // jpegtest: the JPEG plug-in below its VideoToolbox side, with nothing sent to
 // the GPU or the kernel. It checks:
 //
-//   1. vcnjpeg/jpegprep.c gives the block the shape Mesa gives it (SOI, DQT, DHT,
-//      SOF0, SOS, scan, EOI) and the same picture: ImageIO decodes the
-//      original and the rewritten file to the same pixels;
+//   1. vcnjpeg/jpegprep.c gives the block the shape Mesa gives it (SOI,
+//      DQT, DHT, SOF0, SOS, scan, EOI) and the same picture: ImageIO decodes
+//      the original and the rewritten file to the same pixels;
 //   2. a picture without Huffman tables (Motion JPEG) gets those of Annex K,
 //      and APPn/COM segments and fill bytes change nothing;
 //   3. 4:2:2 is taken (as YUYV), what the block is not given (4:4:4, grey) is
-//   refused, and no
-//      prefix or damaged copy of a sample is read outside its buffer (the
-//      address sanitizer stops the program if one is);
+//      refused, and no prefix or damaged copy of a sample is read outside its
+//      buffer (the address sanitizer stops the program if one is);
 //   4. vcnjpeg/vcnjpeg.c against a made-up kext behind the transport: the
 //      session needs the plug-in armed and the kext's door; a picture comes
 //      back in an NV12 full-range buffer with the kext's pixels in place; a

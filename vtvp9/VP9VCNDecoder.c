@@ -11,8 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../vcnvp9/vcnvp9.h"
 #include "../vcncommon/vtcolor.h"
+#include "../vcnvp9/vcnvp9.h"
 
 // ---- private CoreMedia / VideoToolbox plugin SPI
 // -------------------------------------------

@@ -193,9 +193,9 @@ uint32_t vcnlegacy_height(VcnLegacy* d);
 // True when the system has slept since this session opened (vcn_session_lost,
 // vcndriver.h): nothing can be decoded on it any more. The codec layer drops
 // the pictures up to its next intra picture and starts a new session there
-// (vcnmpeg2/vcnmpeg2.c, vcnvc1/vcnvc1.c, vcnmpeg4/vcnmpeg4.c), so the host keeps its
-// decoder object and no error reaches it. vcnlegacy_decode says the same in
-// its error until then.
+// (vcnmpeg2/vcnmpeg2.c, vcnvc1/vcnvc1.c, vcnmpeg4/vcnmpeg4.c), so the host
+// keeps its decoder object and no error reaches it. vcnlegacy_decode says the
+// same in its error until then.
 bool vcnlegacy_session_lost(VcnLegacy* d);
 // Says in the session's log that a new session replaces this one, which the
 // system slept through, at `what`, and how many pictures were dropped while

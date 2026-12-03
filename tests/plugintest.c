@@ -2,8 +2,8 @@
 // session replaced by a stand-in (nothing opens the GPU or the driver). Built
 // once for each plug-in, with -DTEST_AV1, -DTEST_VP9, -DTEST_JPEG,
 // -DTEST_MPEG2, -DTEST_VC1 or -DTEST_MPEG4 (the last three share
-// vcnlegacy/vtlegacy.h and have no hidden frames: their sample 6 is one more shown
-// frame). It checks:
+// vcnlegacy/vtlegacy.h and have no hidden frames: their sample 6 is one more
+// shown frame). It checks:
 //
 //   1. the factory refuses a NULL result pointer;
 //   2. a second session start replaces the decoder of the first;

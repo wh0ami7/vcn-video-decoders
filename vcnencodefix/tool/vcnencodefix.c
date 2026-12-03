@@ -509,7 +509,8 @@ static void locate_async(void) {
     // __TEXT starts at file offset 0 / vmaddr 0 in this image
     const uint8_t* m = map;
     uint64_t end = text->addr + text->size;
-    bool same = end <= (uint64_t)st.st_size && b->pushOff + kAsyncPushLen <= end &&
+    bool same = end <= (uint64_t)st.st_size &&
+                b->pushOff + kAsyncPushLen <= end &&
                 b->dispOff + kAsyncDispLen <= end &&
                 !memcmp(m + b->pushOff, b->push, kAsyncPushLen) &&
                 !memcmp(m + b->dispOff, b->disp, kAsyncDispLen);
@@ -970,7 +971,8 @@ static int do_async(task_t task, bool remove, char* msg, size_t len) {
                  hi = base + b->site[kAsyncDtorEntry].off + 0xfc;
   for (int attempt = 0; attempt < 20; attempt++) {
     if (task_suspend(task) != KERN_SUCCESS) break;
-    if (!no_frame_inside(task, lo, hi) || !no_thread_inside(task, r, kAsyncSites)) {
+    if (!no_frame_inside(task, lo, hi) ||
+        !no_thread_inside(task, r, kAsyncSites)) {
       task_resume(task);
       usleep(1000);
       continue;
@@ -1538,8 +1540,8 @@ static void remember_new(pid_t pid, unsigned tick) {
       return;
     }
 }
-static void check_new(unsigned tick, bool preset, bool wide, bool async, bool cc,
-                      bool hevc10) {
+static void check_new(unsigned tick, bool preset, bool wide, bool async,
+                      bool cc, bool hevc10) {
   for (int k = 0; k < kMaxNew; k++) {
     if (!gNew[k].pid) continue;
     bool svc = (preset || wide || async || hevc10) && is_service(gNew[k].pid);

@@ -1,6 +1,6 @@
 /*
- * jpeg_app.h - how a program asks the VCNJpeg kext (vcnjpegkext/) to decode a JPEG
- * without a user client of its own: through the AMD accelerator's video
+ * jpeg_app.h - how a program asks the VCNJpeg kext (vcnjpegkext/) to decode a
+ * JPEG without a user client of its own: through the AMD accelerator's video
  * context, the connection every sandboxed process may open.
  *
  *   IOServiceOpen(accelerator, task, 3, &conn)      type 3 = video context

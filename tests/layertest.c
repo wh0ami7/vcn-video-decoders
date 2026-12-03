@@ -1,6 +1,6 @@
 // layertest: the MPEG-2, VC-1 and MPEG-4 codec layers (vcnmpeg2/vcnmpeg2.c,
-// vcnvc1/vcnvc1.c) on a stand-in for vcnlegacy/vcnlegacy.c: nothing opens the GPU
-// or the driver. The stand-in records every command the layer would send to
+// vcnvc1/vcnvc1.c) on a stand-in for vcnlegacy/vcnlegacy.c: nothing opens the
+// GPU or the driver. The stand-in records every command the layer would send to
 // the firmware, so the test sees what goes out for a stream and which picture
 // comes back for each sample. It checks:
 //

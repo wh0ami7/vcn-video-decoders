@@ -1,11 +1,11 @@
 //
 //  apps_test - host checks of VCNJpeg's door (kext/apps_handler.hpp) and of
 //  when it powers the block (kext/idle_logic.hpp), built with the address and
-//  undefined-behaviour sanitizers by vcnjpegkext/build.sh. The handler, the stream
-//  check and the idle logic are the kext's own files; what stands in for the
-//  kernel here is the clock, the idle timer (a thread_call in the kext), the
-//  power request, the block of buffers and the decode itself, which writes a
-//  known pattern instead of asking the GPU.
+//  undefined-behaviour sanitizers by vcnjpegkext/build.sh. The handler, the
+//  stream check and the idle logic are the kext's own files; what stands in for
+//  the kernel here is the clock, the idle timer (a thread_call in the kext),
+//  the power request, the block of buffers and the decode itself, which writes
+//  a known pattern instead of asking the GPU.
 //
 //    apps_test <sample.jpg>
 //
