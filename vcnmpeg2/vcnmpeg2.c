@@ -36,6 +36,7 @@ typedef struct {
   // needed a reference the session rebuilt at the wake does not have yet.
   unsigned dropped;
   bool ramping;  // rebuilt after a sleep: drop what has no reference yet
+  bool broken;   // stopped: the stream sent no intra picture after the sleep
 } VcnMpeg2;
 
 // Mesa's NUM_MPEG2_REFS: a reference index is kept within the last six
@@ -111,6 +112,9 @@ static void end_session(VcnMpeg2* d) {
   d->frameNumber = 0;
   d->refs = 0;
   d->refNumber[0] = d->refNumber[1] = 0;
+  // The rebuild after a sleep sets ramping back right after end_session.
+  d->ramping = false;
+  d->dropped = 0;
 }
 
 static int on_picture(void* ctx, Mpeg2Parser* p, const Mpeg2Picture* pic) {
@@ -143,7 +147,18 @@ static int on_picture(void* ctx, Mpeg2Parser* p, const Mpeg2Picture* pic) {
   // dropped by the reference check below (ramping).
   if (d->vcn && vcnlegacy_session_lost(d->vcn)) {
     if (pic->coding_type != MPEG2_I) {
-      d->dropped++;
+      // Bounded like the AV1 and VP9 rebuilds (REBUILD_MAX_DROPPED there): a
+      // stream that sends no intra picture is stopped as a device failure, so
+      // the host can hand it to another decoder, instead of dropping pictures
+      // for however long the stream goes without one.
+      if (++d->dropped > 600) {
+        d->broken = true;
+        d->failure = VCNLEGACY_FAIL_DEVICE;
+        snprintf(d->err, sizeof(d->err),
+                 "no intra picture in %u frames after the system sleep",
+                 d->dropped);
+        return -1;
+      }
       return 0;
     }
     vcnlegacy_log_rebuild(d->vcn, "an MPEG-2 I picture", d->dropped);
@@ -275,6 +290,14 @@ static int decode(void* v, const uint8_t* chunk, size_t size,
   d->outCtx = ctx;
   d->err[0] = 0;
   d->failure = VCNLEGACY_FAIL_STREAM;
+  if (d->broken) {
+    snprintf(d->err, sizeof(d->err),
+             "session stopped: no intra picture in %u frames after the "
+             "system sleep",
+             d->dropped);
+    d->failure = VCNLEGACY_FAIL_DEVICE;
+    return -1;
+  }
   int r = mpeg2_parse_chunk(&d->parser, chunk, size, on_picture, d);
   if (r && !d->err[0]) {
     snprintf(d->err, sizeof(d->err), "%s",
