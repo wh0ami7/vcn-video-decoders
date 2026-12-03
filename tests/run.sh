@@ -125,7 +125,7 @@ stuck GPU; a sleep: decode on, rebuild at a key frame; hidden frames keep their 
 picture; a VP9 reference more than 2x \
 smaller is refused and a failed frame empties its slots (made-up driver)" sessions
 check "sessiontest notices when those VP9 rules are broken (3 damaged builds)" ./mutants.sh
-check "the installer engine refuses a volume that is not the running system, checks the snapshot it blesses and puts the root back when it is wrong (made-up volume)" ./enginetest.sh
+check "the installer engine refuses a volume that is not the running system, checks the snapshot it blesses and puts the root back when it is wrong, links the decoders for apps that also encode (made-up volume)" ./enginetest.sh
 
 if (( ${#failed} )); then
   echo "FAILED: ${(j:, :)failed}"

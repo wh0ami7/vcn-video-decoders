@@ -58,6 +58,13 @@ AV1=AV1VCNDecoder.bundle
 VP9=VP9VCNDecoder.bundle
 BUILDS_JSON=$RES/validated-builds.json
 PLUGDIR=System/Library/Video/Plug-Ins
+# A second way to the plug-ins, read by the decoder side of VideoToolbox only: one link per plug-in, to its copy in
+# PLUGDIR. CoreMedia keeps one list per plug-in folder, made with the rules of the first part of the process that
+# reads the folder. The encoder side reads /System/Library/Video/Plug-Ins too, demanding Apple's signature, so an app
+# that looks at the encoders before it decodes (DaVinci Resolve does at launch) loses both decoders until it quits.
+# The decoder side reads this folder without a signature check (read in VideoToolbox and CoreMedia of Sequoia 15
+# and Tahoe 26; checked on Tahoe 26.7.3 with DaVinci Resolve) and the encoder side never reads it.
+ALIASDIR=System/Volumes/macOS/System/Library/Video/Plug-Ins
 MNT=/System/Volumes/Update/mnt1
 ROOTFS=/  # the snapshot the Mac booted is mounted here
 if [[ ${VCNVT_TESTING:-0} -eq 1 ]]; then MNT=${VCNVT_TEST_MNT:?}; ROOTFS=${VCNVT_TEST_ROOT:-/}; fi
@@ -179,6 +186,17 @@ preflight() {
     HARD_FAIL=1; HARD_OTHER=1
   fi
 
+  # 7b. the links that keep the decoders in apps that look at the encoders first (not blocking: install puts them
+  #     in place). Looked at when decoders of ours are on the system now.
+  if [[ -d "/$PLUGDIR/$AV1" || -d "/$PLUGDIR/$VP9" ]]; then
+    local noalias=$(missing_aliases | tr '\n' ' ')
+    if [[ -z "$noalias" ]]; then
+      add_check aliases "Decoders in apps that also encode" ok "linked from /$ALIASDIR, so apps that look at the encoders first (DaVinci Resolve, for one) keep them"
+    else
+      add_check aliases "Decoders in apps that also encode" warn "no link in /$ALIASDIR for ${noalias% }: apps that look at the encoders first (DaVinci Resolve, for one) decode in software. Install again to put the links in place."
+    fi
+  fi
+
   BLOCK_OVERRIDABLE=0
   if [[ $HARD_FAIL -eq 1 ]]; then CAN_INSTALL=0
   elif [[ $SOFT_FAIL -eq 1 ]]; then CAN_INSTALL=0; BLOCK_OVERRIDABLE=1
@@ -191,7 +209,19 @@ preflight() {
 
 cdhash_of() { codesign -dvvv "$1" 2>&1 | awk -F= '/^CDHash=/{print $2}'; }
 
-# none | current | outdated  — what is in /System/Library/Video/Plug-Ins right now
+# The bundles in /System/Library/Video/Plug-Ins right now without their link in /System/Volumes/macOS/... (see
+# ALIASDIR), one name per line.
+missing_aliases() {
+  local b
+  for b in $AV1 $VP9; do
+    [[ -d "/$PLUGDIR/$b" ]] || continue
+    [[ -L "/$ALIASDIR/$b" && "$(readlink "/$ALIASDIR/$b")" == "/$PLUGDIR/$b" ]] || print -r -- $b
+  done
+  return 0
+}
+
+# none | current | outdated  — what is in /System/Library/Video/Plug-Ins right now (bundles without their links in
+# ALIASDIR count as outdated, so the app offers the update that puts the links in place)
 installed_state() {
   local live=/$PLUGDIR any=0 same=1 b
   for b in $AV1 $VP9; do
@@ -202,6 +232,7 @@ installed_state() {
       same=0
     fi
   done
+  [[ -n "$(missing_aliases)" ]] && same=0
   if [[ $any -eq 0 ]]; then echo none
   elif [[ $same -eq 1 ]]; then echo current
   else echo outdated
@@ -553,6 +584,70 @@ safe_rm_bundle() { # path
   rm -rf -- "$p"
 }
 
+# ---- the folder of links (ALIASDIR) on the mounted system volume ----
+# Each folder on the way to it must be missing, empty or hold only the next one, and the folder itself only links of
+# ours. If macOS ever puts something of its own in /System/Volumes/macOS, the links are left out rather than mixed
+# with it.
+alias_room() {
+  local d=$MNT/System/Volumes n i
+  local -a levels=(macOS System Library Video Plug-Ins) inside
+  for (( i = 1; i <= ${#levels}; i++ )); do
+    d=$d/$levels[i]
+    [[ -e $d || -L $d ]] || return 0
+    [[ -d $d && ! -L $d ]] || return 1
+    inside=( $d/*(DN:t) )
+    if (( i < ${#levels} )); then
+      (( ${#inside} == 0 )) || [[ ${#inside} -eq 1 && $inside[1] == $levels[i+1] ]] || return 1
+    else
+      for n in $inside; do [[ ( $n == $AV1 || $n == $VP9 ) && -L $d/$n ]] || return 1; done
+    fi
+  done
+  return 0
+}
+
+# Deletes one link of ours in the folder of links, and nothing else.
+safe_rm_alias() { # path
+  local p=$1
+  [[ ${p:h} == */$ALIASDIR && ( ${p:t} == $AV1 || ${p:t} == $VP9 ) ]] \
+    || { echo "REFUSING to delete unexpected path: '$p'" >&2; return 1; }
+  if [[ -L $p ]]; then rm -f -- "$p"
+  elif [[ -e $p ]]; then echo "REFUSING to delete $p: it is not a link" >&2; return 1
+  fi
+}
+
+# One link per bundle, to its copy in the system folder.
+link_aliases() {
+  local dir=$MNT/$ALIASDIR b
+  if ! alias_room; then
+    echo "note: $MNT/System/Volumes/macOS holds something that is not ours; no links made, so apps that look at the encoders first (DaVinci Resolve, for one) decode in software" >&2
+    return 0
+  fi
+  ( umask 022; mkdir -p "$dir" ) || return 1
+  for b in $AV1 $VP9; do
+    [[ -L $dir/$b && "$(readlink "$dir/$b")" == /$PLUGDIR/$b ]] && continue
+    safe_rm_alias "$dir/$b" || return 1
+    ln -s "/$PLUGDIR/$b" "$dir/$b" || return 1
+    [[ "$(readlink "$dir/$b")" == /$PLUGDIR/$b ]] || { echo "could not link $dir/$b" >&2; return 1; }
+    echo "linked $dir/$b"
+  done
+}
+
+# Every link of ours, then the folders the install made once they are empty (rmdir takes empty folders only).
+drop_aliases() {
+  local dir=$MNT/$ALIASDIR b d
+  for b in $AV1 $VP9; do
+    [[ -e $dir/$b || -L $dir/$b ]] || continue
+    safe_rm_alias "$dir/$b" || return 1
+    echo "removed $dir/$b"
+  done
+  d=$dir
+  while [[ $d == $MNT/System/Volumes/?* && -d $d && ! -L $d ]]; do
+    rmdir "$d" 2>/dev/null || break
+    d=${d:h}
+  done
+  return 0
+}
+
 install_one() { # src-bundle-dir  name
   # NOTE: one assignment per line. In zsh `local a=$1 b=$2 c=$b` expands the whole line before
   # assigning, so $b is still empty when c is built.
@@ -601,6 +696,7 @@ do_install() {
   fi
   install_one "$RES/$AV1" "$AV1" || exit 1
   install_one "$RES/$VP9" "$VP9" || exit 1
+  link_aliases || exit 1
   bless_snapshot "the install" present || exit 1
   echo "OK: reboot to load the decoders"
 }
@@ -644,7 +740,7 @@ do_uninstall() {
   if update_staged "$(system_volume)"; then
     note "warning: a macOS update is staged; Software Update may revert the volume at the next boot (the decoders are then gone too)"
   fi
-  if [[ ! -e "$MNT/$PLUGDIR/$AV1" && ! -e "$MNT/$PLUGDIR/$VP9" ]]; then
+  if [[ ! -e "$MNT/$PLUGDIR/$AV1" && ! -e "$MNT/$PLUGDIR/$VP9" && ! -L "$MNT/$ALIASDIR/$AV1" && ! -L "$MNT/$ALIASDIR/$VP9" ]]; then
     # Nothing to remove from a volume that matches what the Mac boots next: no new snapshot is made for that.
     note "the decoders are not on the system volume; nothing to remove"
     release_system
@@ -653,7 +749,8 @@ do_uninstall() {
   fi
   safe_rm_bundle "$MNT/$PLUGDIR/$AV1" || exit 1
   safe_rm_bundle "$MNT/$PLUGDIR/$VP9" || exit 1
-  note "removed both bundles"
+  drop_aliases || exit 1
+  note "removed both bundles and their links"
   bless_snapshot "the uninstall" absent || exit 1
   echo "OK: reboot to apply"
 }

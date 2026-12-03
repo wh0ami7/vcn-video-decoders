@@ -25,6 +25,7 @@ The app refuses to install when something would not work or could be unsafe, and
 | Supported AMD GPU | warning only; Navi 21 is the known-good family |
 | System video plug-ins intact | Apple's own plug-ins must be complete; if any is missing the app offers **Repair**, which copies only the missing ones back from Apple's sealed snapshot of the same macOS build (and installs the decoders in the same reboot) |
 | Decoder bundles present | the app was unzipped intact |
+| Decoders in apps that also encode | warning only, shown when the decoders are installed: each bundle also needs a link in `/System/Volumes/macOS/System/Library/Video/Plug-Ins`, a folder only VideoToolbox's decoder side reads. Without it an app that looks at the encoders before it decodes (DaVinci Resolve does at launch) loses both decoders until it quits, because CoreMedia lists `/System/Library/Video/Plug-Ins` once per process with the encoder side's rule (Apple's signature only). **Install** puts the links in place (an install without them counts as outdated) and **Uninstall** takes them away |
 
 It also detects whether the decoders are already installed and up to date (cdhash compare), and
 offers **Update** or **Uninstall** accordingly. Undo everything: **Uninstall** + reboot, or

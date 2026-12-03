@@ -11,7 +11,10 @@
 #   - notices a bless that did not change the root snapshot, or made a system without boot.efi, and puts the root
 #     snapshot back to the one it was;
 #   - does not make a snapshot when there is nothing to remove;
-#   - refuses a mount of another volume on its mount point.
+#   - refuses a mount of another volume on its mount point;
+#   - puts a link per bundle in System/Volumes/macOS/System/Library/Video/Plug-Ins (the folder only the decoder side
+#     of VideoToolbox reads) on install, takes the links and the empty folders away on uninstall, and leaves the
+#     links out when that folder holds something that is not ours.
 # usage: enginetest.sh [folder holding AV1VCNDecoder.bundle and VP9VCNDecoder.bundle]
 set -u
 ROOT=${0:A:h:h}
@@ -43,6 +46,9 @@ U_BOOT=22222222-2222-2222-2222-222222222222
 ORIG_NAME=com.apple.os.update-$(printf 'A%.0s' {1..64})
 BOOT_NAME=com.apple.bless.AAAAAAAA-0000-0000-0000-000000000000
 PLUG=System/Library/Video/Plug-Ins
+ALIAS=System/Volumes/macOS/System/Library/Video/Plug-Ins
+# both links in place in a tree, pointing at the system copies
+linked() { [[ $(readlink $1/$ALIAS/AV1VCNDecoder.bundle) == /$PLUG/AV1VCNDecoder.bundle && $(readlink $1/$ALIAS/VP9VCNDecoder.bundle) == /$PLUG/VP9VCNDecoder.bundle ]]; }
 
 make_tree() { # dir with-ours(0|1)
   local t=$1 b
@@ -171,6 +177,26 @@ check "uninstall: nothing is left mounted" "[[ ! -s $W/mounts ]]"
 check "uninstall: what it did is logged" "grep -q 'will boot' $W/mnt1.log"
 cleanup
 
+# 1b. uninstall of an install with the links: links and the folders made for them go too
+new_world 1
+mkdir -p $W/live/$ALIAS
+for b in AV1VCNDecoder VP9VCNDecoder; do ln -s /$PLUG/$b.bundle $W/live/$ALIAS/$b.bundle; done
+rm -rf $W/snaps/$BOOT_NAME && ditto $W/live $W/snaps/$BOOT_NAME
+run_engine uninstall; rc=$?
+check "uninstall with links: succeeds and the links are gone" "[[ $rc -eq 0 && ! -L $W/live/$ALIAS/AV1VCNDecoder.bundle && ! -L $W/live/$ALIAS/VP9VCNDecoder.bundle ]]"
+check "uninstall with links: the folders made for them are gone, System/Volumes is kept" "[[ ! -e $W/live/System/Volumes/macOS && -d $W/live/System/Volumes ]]"
+check "uninstall with links: the new snapshot has neither bundles nor links" "[[ \$(root_uuid) != $U_BOOT && ! -e $W/snaps/\$(root_name)/$PLUG/AV1VCNDecoder.bundle && ! -L $W/snaps/\$(root_name)/$ALIAS/AV1VCNDecoder.bundle ]]"
+cleanup
+
+# 1c. only the links left (bundles already gone): still something to remove
+new_world 0
+mkdir -p $W/live/$ALIAS
+ln -s /$PLUG/AV1VCNDecoder.bundle $W/live/$ALIAS/AV1VCNDecoder.bundle
+rm -rf $W/snaps/$BOOT_NAME && ditto $W/live $W/snaps/$BOOT_NAME
+run_engine uninstall; rc=$?
+check "a link left alone: uninstall removes it in a new snapshot" "[[ $rc -eq 0 && \$(bless_calls) -eq 1 && ! -L $W/live/$ALIAS/AV1VCNDecoder.bundle ]]"
+cleanup
+
 # 2. the volume is not what the Mac boots next: it lacks the decoders the snapshot has (what a revert leaves)
 new_world 1
 rm -rf $W/live/$PLUG/AV1VCNDecoder.bundle $W/live/$PLUG/VP9VCNDecoder.bundle; touch $W/live/$PLUG
@@ -277,6 +303,14 @@ if [[ $rc -eq 2 ]]; then
 else
   check "install: succeeds, the volume and the new snapshot hold both bundles" "[[ $rc -eq 0 && -f $W/live/$PLUG/AV1VCNDecoder.bundle/Contents/Info.plist && -f $W/snaps/\$(root_name)/$PLUG/VP9VCNDecoder.bundle/Contents/Info.plist && \$(root_uuid) != $U_BOOT ]]"
   check "install: nothing is left mounted" "[[ ! -s $W/mounts ]]"
+  check "install: the volume and the new snapshot link both bundles from System/Volumes/macOS" "linked $W/live && linked $W/snaps/\$(root_name)"
+  cleanup
+  # 8b. something that is not ours in System/Volumes/macOS: install goes on without the links, and says so
+  new_world 0
+  mkdir -p $W/live/System/Volumes/macOS/Other
+  rm -rf $W/snaps/$BOOT_NAME && ditto $W/live $W/snaps/$BOOT_NAME
+  ENGINE_ARGS=--force run_engine install; rc=$?
+  check "install beside something not ours: succeeds, makes no link, keeps it, says why" "[[ $rc -eq 0 && ! -e $W/live/$ALIAS && -d $W/live/System/Volumes/macOS/Other ]] && grep -q 'no links made' $W/out.txt"
 fi
 cleanup
 
