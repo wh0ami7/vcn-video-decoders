@@ -45,6 +45,9 @@ async (HEVC, 40 Mbps): 5120x2880 @ 60 fps repeated 31 of 1210 frames, all in the
 380, also in the first 2 s; 7680x4320 @ 30 fps still falls behind (370 of 493 repeated), as the encoder tops out
 near 28 fps.
 
+warick tested the encoding fix on an RX 6900 XT and on Apple Silicon Macs; his OBS reports at 5K and 8K led to
+the *async* fix.
+
 From 1.3.0 the service also fixes one decoding problem:
 
 | Problem | What you see | Fixed by |

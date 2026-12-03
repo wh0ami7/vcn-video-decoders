@@ -259,13 +259,16 @@ Details, limits and the command-line install are in `vcnencodefix/README.md`. Ve
 | Folder | What it is |
 |---|---|
 | `vcnav1/` | AV1 core: bitstream parser, VCN submission. `decode_ivf` test tool |
-| `vcncommon/` | What both cores share: the driver interface (`avd.h`), the accelerator lookup and the driver build check (`vcndriver.c`) |
+| `vcncommon/` | What the cores share: the driver interface (`avd.h`), the accelerator lookup, the driver build check and the sleep mark (`vcndriver.c`), the session (`vcnsession.c`), the pictures' colour (`vcncolor.h`, `vtcolor.h`) |
 | `vcnvp9/` | VP9 core: parser, VCN messages, IVF/WebM readers. `decode_vp9` test tool |
 | `vtav1/` | `AV1VCNDecoder.bundle`, the VideoToolbox plug-in for `av01`. `vtav1test` drives it through the public VT API |
 | `vtvp9/` | `VP9VCNDecoder.bundle`, the VideoToolbox plug-in for `vp09`. `vtvp9test` drives it through the public VT API |
 | `vcnlegacy/` | MPEG-2, VC-1 and MPEG-4: the shared session and VideoToolbox side, `decode_legacy` and `vtlegacytest`. See its README |
 | `vcnmpeg2/`, `vcnvc1/`, `vcnmpeg4/` | Each codec's parser and codec layer |
 | `vtmpeg2/`, `vtvc1/`, `vtmpeg4/` | `MPEG2VCNDecoder.bundle`, `VC1VCNDecoder.bundle`, `MPEG4VCNDecoder.bundle` (not in the installer) |
+| `vcnjpeg/`, `vtjpeg/` | JPEG and Motion JPEG: the preparer and the session that talks to VCNJpeg, and `JPEGVCNDecoder.bundle` with `vtjpegtest` (not in the installer) |
+| `vcnjpegkext/` | VCNJpeg: Lilu kext that runs the VCN's JPEG block for that plug-in, 26.7.3 only, off by default. See its README |
+| `vcnresolve/` | DaVinci Resolve: `vcnresolve.dylib` and its installer, for VP9 in WebM and Matroska on the GPU (not in the app). See its README |
 | `installer/` | The graphical installer app and its shell engine. See `installer/README.md` |
 | `vcnencodefix/` | The optional encoding fix (VCNEncodeFix): kext, service, scripts, tests. `prebuilt/` holds the built package the installer embeds |
 | `vcnvtkext/` | VCNVTLoader: Lilu kext that lets Safari load the plug-ins when AMFIPass or the boot-arg don't. Optional, see its README |
