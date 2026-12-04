@@ -210,7 +210,7 @@ no GPU (see `tests/README.md`).
 macOS's hardware encoder leaves three things wrong on Navi 21: the video engine is never asked for clocks and
 can stay at its lowest speed for a whole recording, no speed preset is ever selected, and every HEVC frame wider
 than 4096 runs a small GPU job with more threads per group than the GPU allows, which stalls it.
-**VCNEncodeFix 1.6.0** fixes all three with a background service (patches the encoder process in memory, no reboot)
+**VCNEncodeFix 1.7.0** fixes all three with a background service (patches the encoder process in memory, no reboot)
 and an optional Lilu kext in the OpenCore EFI (clock floor while encoding). It never touches the system volume.
 From 1.3.0 the same service also lets Continuity Camera (an iPhone as the Mac's camera) and FaceTime calls decode
 the incoming HEVC video on the GPU: it patches each `ContinuityCaptureAgent` and `avconferenced` in memory, in place
@@ -220,6 +220,10 @@ From 1.6.0 it also lets the HEVC encoder take the next frame while the GPU still
 (*async*, 26.7.3, 26.7.4, 15.8.2 and 15.8.3; `--no-async` turns it off): on an RX 6800 XT with 26.7.3, 3840x2160
 from 83 to 106 fps, 5120x2880 from 48 to 62 fps (60 fps paced now holds, also in OBS), 7680x4320 from 22 to
 28 fps, with every frame copied into the encoder's buffers as OBS does. Not run on Sequoia.
+From 1.7.0 it can also give Chrome, Discord and WhatsApp the GPU's H.264 encoder for video calls, with the video
+engine's own rate control following the call's bitrate (*llrc*, 26.7.3 only, off unless installed with
+`./install.sh --llrc`): a Chrome 158 call at 1280x720 went from 19 fps on the CPU (OpenH264) to 29 fps on the GPU,
+with less CPU. Not run in a Discord or WhatsApp call yet.
 
 It is separate from the decoders: the installer shows it in its own collapsed section, with its own checks
 (including an "Access to the encoder process" line) and Install/Remove buttons, and installs nothing unless asked.
