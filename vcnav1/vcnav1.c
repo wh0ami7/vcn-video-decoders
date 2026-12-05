@@ -14,6 +14,7 @@
 #include "avd.h"
 #include "vcndriver.h"
 #include "vcnkeep.h"
+#include "vtglobal.h"
 
 int vcnav1_debug = 0;
 int vcnav1_gpu_armed = 0;
@@ -66,6 +67,7 @@ struct VcnAV1 {
       pool;  // decode targets; references live in the driver's internal DPB
   uint32_t poolW, poolH;
   bool poolTen;
+  bool globalSurfaces;  // vcnav1_set_global_surfaces
   bool stuck;   // a command never finished: the GPU may still hold it
   bool broken;  // stuck, or a driver call failed: nothing more goes out
   // The system slept since the driver side opened: frames still go to it, and
@@ -171,6 +173,14 @@ CFDictionaryRef vcnav1_copy_pixel_buffer_attributes(uint32_t w, uint32_t h,
   }
   return a;
 }
+void vcnav1_set_global_surfaces(VcnAV1* d, bool on) {
+  if (d->globalSurfaces == on) return;
+  d->globalSurfaces = on;
+  if (d->pool) {  // made without the flag: the next frame makes a new one
+    CVPixelBufferPoolRelease(d->pool);
+    d->pool = NULL;
+  }
+}
 static CVPixelBufferRef new_target(VcnAV1* d, uint32_t w, uint32_t h,
                                    bool tenBit) {
   if (d->pool && (d->poolW != w || d->poolH != h || d->poolTen != tenBit)) {
@@ -180,6 +190,12 @@ static CVPixelBufferRef new_target(VcnAV1* d, uint32_t w, uint32_t h,
   if (!d->pool) {
     CFDictionaryRef attrs = vcnav1_copy_pixel_buffer_attributes(w, h, tenBit);
     if (!attrs) return NULL;
+    if (d->globalSurfaces) {  // the client asked for them (vtglobal.h)
+      CFDictionaryRef g = vcn_copy_attrs_global(attrs);
+      CFRelease(attrs);
+      attrs = g;
+      if (!attrs) return NULL;
+    }
     CVReturn r = CVPixelBufferPoolCreate(NULL, NULL, attrs, &d->pool);
     CFRelease(attrs);
     if (r) {

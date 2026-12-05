@@ -69,6 +69,21 @@ signs Resolve again ad hoc. Profiles 1 and 3, 12-bit streams and Resolve builds 
 know keep Resolve's own decoder. Checked in RyzenStatus with Resolve Studio 21.2.0 on Tahoe
 26.7.3. Details: `vcnresolve/README.md`.
 
+## Decoders 0.4.1: Firefox shows the picture
+
+- Firefox played the sound of a video these decoders took and showed a black picture. Firefox
+  draws in another process: it sends each decoded frame there by IOSurface ID, and that process
+  opens it with `IOSurfaceLookup`, which only finds surfaces made with `kIOSurfaceIsGlobal`.
+  Firefox asks for that flag in its session's destination attributes, but the decoders fill
+  buffers from pools of their own and never carried it over.
+- Every decoder (AV1, VP9, MPEG-2, VC-1, MPEG-4 and Motion JPEG) now reads the destination
+  attributes when a session starts (`VTDecoderSessionGetDestinationPixelBufferAttributes`) and
+  makes global surfaces only when the client asked for them (`vcncommon/vtglobal.h`). Safari
+  and Chrome pass surfaces by Mach port and do not ask, so theirs stay private, as before.
+- Checked in RyzenStatus (decoders 0.3.10, the same code) on an RX 6800 XT with AV1 in two
+  processes: with Firefox's attributes the second process finds every surface it looks up
+  (none before); without them it finds none, as before. 300 frames, 0 errors, same speed.
+
 ## Decoders 0.4.0
 
 Everything since 0.3.6. RyzenStatus ships the same decoder code as its 0.3.7 to 0.3.9 (with
