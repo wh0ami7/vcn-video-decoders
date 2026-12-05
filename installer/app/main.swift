@@ -23,7 +23,21 @@ struct Preflight: Decodable {
 enum Confirm: Identifiable, Hashable {
   case install, installAnyway, uninstall, reboot, repair
   case encode(EncodeConfirm)
-  var id: Int { hashValue }
+  // Stable ids for .alert(item:): hashValue is not an identity (Swift Hashable).
+  var id: String {
+    switch self {
+    case .install: return "install"
+    case .installAnyway: return "installAnyway"
+    case .uninstall: return "uninstall"
+    case .reboot: return "reboot"
+    case .repair: return "repair"
+    case .encode(let e):
+      switch e {
+      case .install(let efi): return "encode-install-\(efi?.id ?? "service")"
+      case .uninstall(let efi): return "encode-uninstall-\(efi?.id ?? "service")"
+      }
+    }
+  }
 }
 
 enum Phase: Equatable {

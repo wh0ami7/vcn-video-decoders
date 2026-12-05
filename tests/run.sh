@@ -53,6 +53,11 @@ av1state() {
     { cat "${B}/av1state.txt"; return 1; }
 }
 check "a refused AV1 sample leaves the parser consistent" av1state
+keeptest() {
+  "${B}/keeptest" > "${B}/keeptest.txt" ||
+    { cat "${B}/keeptest.txt"; return 1; }
+}
+check "rebuild keep-list restores pictures on OOM" keeptest
 vp9state() {
   "${B}/vp9state" media/vp9/vp90-2-05-resize.ivf > "${B}/vp9state.txt" ||
     { cat "${B}/vp9state.txt"; return 1; }

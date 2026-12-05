@@ -17,6 +17,7 @@ xcrun clang "${TFLAGS[@]}" -I../vcnav1 -I../vcnvp9 parsedigest.c \
   ../vcnav1/av1parse.c ../vcnvp9/vp9parse.c -o "${B}/parsedigest"
 xcrun clang "${TFLAGS[@]}" -I../vcnav1 av1state.c ../vcnav1/av1parse.c \
   -o "${B}/av1state"
+xcrun clang "${TFLAGS[@]}" -I../vcncommon keeptest.c -o "${B}/keeptest"
 xcrun clang "${TFLAGS[@]}" -I../vcnvp9 vp9state.c ../vcnvp9/vp9parse.c \
   -o "${B}/vp9state"
 # The colour of the pictures: the parsers' colour fields, the HDR metadata and

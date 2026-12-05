@@ -27,10 +27,8 @@ B=$HERE/build
 OBJ=$B/obj
 FINAL=$B/$NAME.kext
 OUT=$OBJ/$NAME.kext  # assembled here; it replaces $FINAL only when everything worked
-[[ -f $LILU/Contents/Resources/Library/plugin_start.cpp && -f $MKSDK/Library/x86_64/libkmod.a ]] || {
-  print "Lilu.kext (DEBUG) and MacKernelSDK not found: set KEXT_SDK, or LILU_KEXT and MACKERNELSDK"; exit 1; }
-rm -rf $OBJ && mkdir -p $OBJ $OUT/Contents/MacOS
 
+# Host tests need no Lilu / MacKernelSDK.
 if [[ ${1:-} == tests ]]; then
   T=$B/tests
   mkdir -p $T
@@ -38,10 +36,16 @@ if [[ ${1:-} == tests ]]; then
       -fno-sanitize-recover=undefined -I$HERE/kext -I$HERE/tools -I$ROOT/vcnjpeg)
   xcrun clang++ $TF $HERE/tests/cmds_test.cpp -o $T/cmds_test
   xcrun clang++ $TF -DJC_MAX_DIM=16384 $HERE/tests/apps_test.cpp -o $T/apps_test
+  xcrun clang++ $TF $HERE/tests/power_test.cpp -o $T/power_test
   xcrun clang -arch x86_64 -O1 -Wall -Wextra -Werror $HERE/tests/hwlibs_oracle.c -o $T/hwlibs_oracle
   xcrun clang -arch x86_64 -O1 -Wall -Wextra -Werror $HERE/tests/x6000_oracle.c -o $T/x6000_oracle
   print "built the test programs in vcnjpegkext/build/tests"
+  exit 0
 fi
+
+[[ -f $LILU/Contents/Resources/Library/plugin_start.cpp && -f $MKSDK/Library/x86_64/libkmod.a ]] || {
+  print "Lilu.kext (DEBUG) and MacKernelSDK not found: set KEXT_SDK, or LILU_KEXT and MACKERNELSDK"; exit 1; }
+rm -rf $OBJ && mkdir -p $OBJ $OUT/Contents/MacOS
 
 KFLAGS=(-std=c++17 -target x86_64-apple-macos10.15 -fapple-kext -mkernel -nostdlib -nostdinc++
         -DMODULE_VERSION=$VERSION -DPRODUCT_NAME=$NAME -DJC_MAX_DIM=16384

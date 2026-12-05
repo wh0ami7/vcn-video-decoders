@@ -22,7 +22,7 @@ KDK_HWLIBS=${KDK_HWLIBS:-$KDK/System/Library/Extensions/AMDRadeonX6000HWServices
 KDK_X6000=${KDK_X6000:-$KDK/System/Library/Extensions/AMDRadeonX6000.kext/Contents/MacOS/AMDRadeonX6000}
 MESA_DIR=${MESA_DIR:-}
 FFMPEG=${FFMPEG:-$(command -v ffmpeg || true)}
-[[ -x $B/cmds_test && -x $B/apps_test ]] || { print "run vcnjpegkext/build.sh tests first"; exit 1; }
+[[ -x $B/cmds_test && -x $B/apps_test && -x $B/power_test ]] || { print "run vcnjpegkext/build.sh tests first"; exit 1; }
 fails=0 skips=0
 say() { print -r -- "$1 $2"; [[ $1 == ok ]] || fails=$((fails + 1)); }
 skip() { print -r -- "skip $1"; skips=$((skips + 1)); }
@@ -42,6 +42,9 @@ if [[ -n $SAMPLE && -f $SAMPLE ]]; then
   $B/apps_test $SAMPLE > $B/apps_test.txt || fails=$((fails + 1))
   grep -v '^ok ' $B/apps_test.txt || true
   print "$(grep -c '^ok ' $B/apps_test.txt) door checks passed"
+  $B/power_test > $B/power_test.txt || fails=$((fails + 1))
+  grep -v '^PASS ' $B/power_test.txt || true
+  print "$(grep -c '^PASS ' $B/power_test.txt) power giveBack checks passed"
 else
   say FAIL "no 640x480 baseline JPEG: give SAMPLE, or install ffmpeg"
 fi
