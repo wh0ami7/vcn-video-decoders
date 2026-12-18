@@ -55,12 +55,14 @@ jobs:
           zsh -n "$app/Contents/Resources/encode-engine.sh"
           codesign --verify --deep --strict "$app"
 
-      - name: Package DMG and checksum
+      - name: Package DMG, CLI archive, and checksums
         id: package
         shell: bash
         run: |
           set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
           ./installer/make-dmg.sh
+          VERSION="$version" ./installer/build-cli.sh
           dmgs=(installer/build/AMD-VCN-Video-Decoders-*.dmg)
           if [[ ${#dmgs[@]} -ne 1 || ! -f "${dmgs[0]}" ]]; then
             echo "Expected exactly one DMG" >&2
@@ -70,8 +72,13 @@ jobs:
           directory="$(dirname "$dmg")"
           filename="$(basename "$dmg")"
           (cd "$directory" && shasum -a 256 "$filename" > "$filename.sha256")
+          cli="installer/build/vcn-video-decoders-cli-${version}.tar.gz"
+          test -f "$cli"
+          test -f "$cli.sha256"
           echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
           echo "checksum=$dmg.sha256" >> "$GITHUB_OUTPUT"
+          echo "cli=$cli" >> "$GITHUB_OUTPUT"
+          echo "cli_checksum=$cli.sha256" >> "$GITHUB_OUTPUT"
 
       - name: Create or update GitHub release
         shell: bash
@@ -80,10 +87,12 @@ jobs:
           TAG: ${{ github.ref_name }}
           DMG: ${{ steps.package.outputs.dmg }}
           CHECKSUM: ${{ steps.package.outputs.checksum }}
+          CLI: ${{ steps.package.outputs.cli }}
+          CLI_CHECKSUM: ${{ steps.package.outputs.cli_checksum }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG" "$CHECKSUM" \
+            gh release upload "$TAG" "$DMG" "$CHECKSUM" "$CLI" "$CLI_CHECKSUM" \
               --repo "$GITHUB_REPOSITORY" --clobber
           else
             args=(
@@ -95,5 +104,5 @@ jobs:
             if [[ "$TAG" == *-* ]]; then
               args+=(--prerelease)
             fi
-            gh release create "$TAG" "$DMG" "$CHECKSUM" "${args[@]}"
+            gh release create "$TAG" "$DMG" "$CHECKSUM" "$CLI" "$CLI_CHECKSUM" "${args[@]}"
           fi

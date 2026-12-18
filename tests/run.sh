@@ -76,6 +76,11 @@ plugins() {
   done
 }
 check "the plug-ins' VideoToolbox side, with a stand-in decoder" plugins
+pooltile() {
+  "${B}/pooltiletest" > "${B}/pooltiletest.txt" ||
+    { cat "${B}/pooltiletest.txt"; return 1; }
+}
+check "VT pool invariants, decoder properties, and AVIF tiled decode" pooltile
 jpeg_session() {
   "${B}/jpegtest" > "${B}/jpegtest.txt" ||
     { grep -v ^PASS "${B}/jpegtest.txt"; return 1; }

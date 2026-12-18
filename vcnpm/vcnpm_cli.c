@@ -1,0 +1,195 @@
+// CLI for cleanroom userspace AMD VCN PowerPlay clock floor management.
+//
+// Safe read-only subcommands:
+//   vcnpm probe     Discover AMD accelerator, PCI device-id, validated floor
+//   vcnpm dryrun    Build and dump the CWDDE PowerPlay request packets (no GPU)
+//
+// Live GPU subcommand (requires VCNPM_ALLOW_GPU=yes-i-know-it-can-hang):
+//   vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--force-chip]
+
+#include "vcnpm.h"
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void on_signal(int sig) {
+  (void)sig;
+  g_stop = 1;
+}
+
+static void usage(void) {
+  fprintf(
+      stderr,
+      "usage:\n"
+      "  vcnpm probe\n"
+      "  vcnpm dryrun [--floor N] [--client 28|33]\n"
+      "  vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--force-chip]\n"
+      "\n"
+      "Live 'hold' requires %s=%s\n",
+      VCNPM_ALLOW_GPU_ENV, VCNPM_ALLOW_GPU_VAL);
+}
+
+static int cmd_probe(void) {
+  char err[256] = {0};
+  VcnPmSession* s = NULL;
+  VcnPmStatus st = vcnpm_open_iokit(&s, err, sizeof(err));
+  if (st != VCNPM_OK) {
+    fprintf(stderr, "probe failed: %s (%s)\n", vcnpm_status_string(st), err);
+    return 1;
+  }
+  uint32_t devId = vcnpm_device_id(s);
+  VcnPmChipLevels levels;
+  bool known = vcnpm_chip_levels_for_device(devId, &levels);
+  uint32_t defFloor = vcnpm_default_floor_for_device(devId);
+  bool accessible = false;
+  VcnPmStatus ast = vcnpm_check_gpu_accessible(s, &accessible);
+
+  printf("accelerator: %s\n", vcnpm_accelerator_name(s));
+  printf("pci-device:  0x%04x (%s)\n", devId, known ? levels.family : "unknown");
+  if (known) {
+    printf("clock-range: VCLK %u..%u MHz, DCLK %u..%u MHz (validated-default=%s)\n",
+           levels.vclkMinMHz, levels.vclkTopMHz, levels.dclkMinMHz,
+           levels.dclkTopMHz, levels.validatedDefault ? "yes" : "no");
+  }
+  printf("default-floor: %u (VCLK %u MHz, DCLK %u MHz)\n", defFloor,
+         vcnpm_floor_vclk_mhz(defFloor), vcnpm_floor_dclk_mhz(defFloor));
+  printf("gpu-accessible: %s (status=%s)\n", accessible ? "yes" : "no",
+         vcnpm_status_string(ast));
+  vcnpm_close(s);
+  return 0;
+}
+
+static int cmd_dryrun(uint32_t floor, uint32_t client) {
+  VcnPmFloorRequest req;
+  memset(&req, 0, sizeof(req));
+  req.clientType = client;
+  req.contextId = 1u;
+  req.contextHandle = 0x56434E5000000001ULL;
+  req.vclkFloor = floor ? floor : VCNPM_DEFAULT_FLOOR;
+  req.minMclk = VCNPM_DEFAULT_MIN_MCLK;
+  req.pmFlags = 1u;
+
+  VcnPmRequestIn pmIn;
+  VcnPmStatus st = vcnpm_build_pm_request(&req, &pmIn);
+  if (st != VCNPM_OK) {
+    fprintf(stderr, "dryrun failed: %s\n", vcnpm_status_string(st));
+    return 1;
+  }
+  VcnPmActivateIn actIn;
+  vcnpm_build_activate_req(pmIn.clientType, req.contextId, pmIn.contextHandle,
+                           true, 0u, &actIn);
+  printf("selector:   %u (0x%x)\n", VCNPM_SEL_SEND_PM_COMMAND,
+         VCNPM_SEL_SEND_PM_COMMAND);
+  printf("PMRequest:  size=%zu code=0x%08x payload=%u tag=0x%x client=%u "
+         "minMclk=%u vclkFloor=%u (%u MHz / DCLK %u MHz)\n",
+         sizeof(pmIn), pmIn.hdr.code, pmIn.payloadSize, pmIn.tag,
+         pmIn.clientType, pmIn.minMclk, pmIn.vclkFloor,
+         vcnpm_floor_vclk_mhz(pmIn.vclkFloor),
+         vcnpm_floor_dclk_mhz(pmIn.vclkFloor));
+  printf("Activate:   size=%zu code=0x%08x payload=%u client=%u ctxId=%u "
+         "handle=0x%08x%08x activate=%u\n",
+         sizeof(actIn), actIn.hdr.code, actIn.payloadSize, actIn.clientType,
+         actIn.contextId, actIn.contextHigh, actIn.contextLow, actIn.activate);
+  return 0;
+}
+
+static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
+                    bool forceChip) {
+  if (!vcnpm_is_gpu_armed()) {
+    fprintf(stderr, "refused: %s\n", vcnpm_status_string(VCNPM_ERR_NOT_ARMED));
+    return 2;
+  }
+  char err[256] = {0};
+  VcnPmSession* s = NULL;
+  VcnPmStatus st = vcnpm_open_iokit(&s, err, sizeof(err));
+  if (st != VCNPM_OK) {
+    fprintf(stderr, "open failed: %s (%s)\n", vcnpm_status_string(st), err);
+    return 1;
+  }
+
+  uint32_t effFloor = floor ? floor : vcnpm_default_floor_for_device(vcnpm_device_id(s));
+  if (!effFloor) {
+    fprintf(stderr,
+            "no validated default floor for PCI device 0x%04x; pass --floor\n",
+            vcnpm_device_id(s));
+    vcnpm_close(s);
+    return 1;
+  }
+
+  VcnPmFloorRequest req;
+  memset(&req, 0, sizeof(req));
+  req.clientType = client;
+  req.contextId = 1u;
+  req.vclkFloor = effFloor;
+  req.minMclk = VCNPM_DEFAULT_MIN_MCLK;
+  req.pmFlags = 1u;
+  req.allowUnvalidatedChip = forceChip;
+
+  VcnPmRequestOut pmOut;
+  st = vcnpm_acquire_floor(s, &req, &pmOut);
+  if (st != VCNPM_OK) {
+    fprintf(stderr, "acquire failed: %s (pp-result=%u)\n",
+            vcnpm_status_string(st), pmOut.result);
+    vcnpm_close(s);
+    return 1;
+  }
+
+  signal(SIGINT, on_signal);
+  signal(SIGTERM, on_signal);
+  printf("floor active on %s (0x%04x): floor=%u (VCLK %u MHz, DCLK %u MHz), "
+         "client=%u\n",
+         vcnpm_accelerator_name(s), vcnpm_device_id(s), effFloor,
+         vcnpm_floor_vclk_mhz(effFloor), vcnpm_floor_dclk_mhz(effFloor),
+         client);
+  fflush(stdout);
+
+  int elapsed = 0;
+  while (!g_stop && (seconds <= 0 || elapsed < seconds)) {
+    sleep(1);
+    elapsed++;
+  }
+
+  st = vcnpm_release_floor(s);
+  printf("floor released (status=%s)\n", vcnpm_status_string(st));
+  vcnpm_close(s);
+  return st == VCNPM_OK ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    usage();
+    return 2;
+  }
+  const char* cmd = argv[1];
+  uint32_t floor = 0;
+  uint32_t client = VCNPM_CLIENT_VCN0;
+  int seconds = 0;
+  bool forceChip = false;
+
+  for (int i = 2; i < argc; i++) {
+    if (strcmp(argv[i], "--floor") == 0 && i + 1 < argc) {
+      floor = (uint32_t)strtoul(argv[++i], NULL, 0);
+    } else if (strcmp(argv[i], "--client") == 0 && i + 1 < argc) {
+      client = (uint32_t)strtoul(argv[++i], NULL, 0);
+    } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
+      seconds = (int)strtol(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--force-chip") == 0) {
+      forceChip = true;
+    } else {
+      usage();
+      return 2;
+    }
+  }
+
+  if (strcmp(cmd, "probe") == 0) return cmd_probe();
+  if (strcmp(cmd, "dryrun") == 0) return cmd_dryrun(floor, client);
+  if (strcmp(cmd, "hold") == 0)
+    return cmd_hold(floor, client, seconds, forceChip);
+  usage();
+  return 2;
+}

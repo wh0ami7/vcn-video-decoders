@@ -1,0 +1,160 @@
+// Cleanroom AMD VCN 2.0/3.0 hardware encoder core (H.264 & HEVC 8/10-bit).
+//
+// Features:
+//  - H.264 & HEVC hardware encode IB generation over VCN 2.0/3.0 rings/unified Q
+//  - Native VCN presets (speed / balance / quality)
+//  - >4096 px wide encode on VCN 3.0 (up to 7680x4320, no Metal thread cap)
+//  - HEVC 10-bit Main10 (P010) with slice & PPS deblocking QP offsets
+//  - H.264 Low-Latency Rate Control (LLRC) CBR/1-frame VBV/HRD on VCN LLQ ring
+//  - Dynamic bitrate / framerate reconfiguration mid-stream
+//  - Async double-buffered (2-slot) in-flight encode ring
+//  - Automatic sleep/wake forced-IDR + session re-init recovery
+
+#ifndef VCNENC_VCNENC_H_
+#define VCNENC_VCNENC_H_
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../vcniokit/vcniokit.h"
+#include "vcnenc_msg.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define VCNENC_ALLOW_GPU_ENV "VCNENC_ALLOW_GPU"
+#define VCNENC_ALLOW_GPU_VAL "yes-i-know-it-can-hang"
+
+enum {
+  VCNENC_MAX_INFLIGHT = 2,
+  VCNENC_IB_CAPACITY_DW = 512,
+};
+
+typedef enum {
+  VCNENC_CODEC_H264 = 0,
+  VCNENC_CODEC_HEVC = 1,
+} VcnEncCodec;
+
+typedef enum {
+  VCNENC_RC_CQP = 0,
+  VCNENC_RC_VBR = 1,
+  VCNENC_RC_CBR = 2,
+  VCNENC_RC_LLRC_CBR = 3,  // 1-frame VBV + HRD + no-filler on VCN LLQ
+} VcnEncRcMode;
+
+typedef enum {
+  VCNENC_OK = 0,
+  VCNENC_ERR_INVALID_ARG = -1,
+  VCNENC_ERR_NOT_ARMED = -2,
+  VCNENC_ERR_UNSUPPORTED = -3,
+  VCNENC_ERR_BACKEND = -4,
+  VCNENC_ERR_IB_OVERFLOW = -5,
+  VCNENC_ERR_BUSY = -6,
+  VCNENC_ERR_OOM = -7,
+} VcnEncStatus;
+
+typedef struct {
+  VcnEncCodec codec;
+  uint32_t width;
+  uint32_t height;
+  bool tenBit;               // HEVC Main10 P010 (refused for H.264)
+  bool fullRange;
+  bool hdrPqBt2020;          // sets PQ/BT.2020 color volume in input/output fmt
+  VcnEncPreset preset;       // SPEED / BALANCE / QUALITY
+  VcnEncRcMode rcMode;
+  uint32_t targetBitrateBps; // bits/sec (used for VBR/CBR/LLRC)
+  uint32_t peakBitrateBps;   // bits/sec (0 -> defaults from target)
+  uint32_t fpsNum;           // default 30
+  uint32_t fpsDen;           // default 1
+  uint32_t gopLength;        // keyframe interval (default 60)
+  uint32_t qpI;              // default 24
+  uint32_t qpP;              // default 26
+  int32_t hevcDeblockCbQpOffset;  // HEVC slice+PPS Cb deblock QP offset
+  int32_t hevcDeblockCrQpOffset;  // HEVC slice+PPS Cr deblock QP offset
+  bool hevcLoopFilterAcrossSlices;
+  bool realTime;
+  uint32_t vclkFloor;        // optional PowerPlay floor (10 kHz units)
+} VcnEncConfig;
+
+typedef struct {
+  uint64_t lumaGpuAddr;
+  uint64_t chromaGpuAddr;
+  uint32_t lumaPitchBytes;
+  uint32_t chromaPitchBytes;
+  uint32_t alignedHeight;
+  int64_t ptsValue;
+  int32_t ptsTimescale;
+  int64_t durValue;
+  int32_t durTimescale;
+  bool forceKeyFrame;
+  void* userContext;
+} VcnEncFrameInput;
+
+typedef struct {
+  uint32_t slotIndex;
+  uint32_t frameNumber;
+  bool isKeyFrame;
+  bool wasWakeRecovery;
+  uint64_t fenceSeq;
+  const uint8_t* bitstreamData;
+  size_t bitstreamBytes;
+  int64_t ptsValue;
+  int32_t ptsTimescale;
+  int64_t durValue;
+  int32_t durTimescale;
+  void* userContext;
+  VcnEncStatus status;
+} VcnEncPacket;
+
+// Backend interface (real VCN IOKit/AVD driver or deterministic host mock).
+typedef struct {
+  uint32_t pciDeviceId;
+  bool requireArming;
+  void* ctx;
+  int (*submitIb)(void* ctx, uint32_t instance, VcnChannelType channel,
+                  uint32_t slotIndex, const uint32_t* ibDwords, size_t lenDw,
+                  uint64_t fenceSeq);
+  int (*waitFence)(void* ctx, uint32_t slotIndex, uint64_t fenceSeq,
+                   const uint8_t** outBitstream, size_t* outBytes);
+  void (*destroy)(void* ctx);
+} VcnEncBackend;
+
+typedef struct VcnEnc VcnEnc;
+
+extern int vcnenc_gpu_armed;
+bool vcnenc_is_gpu_armed(void);
+
+void vcnenc_config_init(VcnEncConfig* cfg, VcnEncCodec codec, uint32_t width,
+                        uint32_t height);
+
+VcnEncStatus vcnenc_create(const VcnEncConfig* cfg,
+                           const VcnEncBackend* backend, VcnEnc** outEnc);
+void vcnenc_destroy(VcnEnc* enc);
+
+// Dynamic runtime reconfiguration (applied on next frame's IB).
+VcnEncStatus vcnenc_set_bitrate(VcnEnc* enc, uint32_t targetBitrateBps,
+                                uint32_t peakBitrateBps);
+VcnEncStatus vcnenc_set_framerate(VcnEnc* enc, uint32_t fpsNum,
+                                  uint32_t fpsDen);
+VcnEncStatus vcnenc_set_preset(VcnEnc* enc, VcnEncPreset preset);
+VcnEncStatus vcnenc_set_gop_length(VcnEnc* enc, uint32_t gopLength);
+
+// Notify encoder of a system wake event -> forces IDR + full re-init on next
+// submitted frame.
+void vcnenc_notify_wake(VcnEnc* enc);
+
+// Async double-buffered frame submission & completion.
+// If both slots are full, vcnenc_submit_frame returns VCNENC_ERR_BUSY until
+// vcnenc_poll_complete() collects the oldest in-flight slot.
+VcnEncStatus vcnenc_submit_frame(VcnEnc* enc, const VcnEncFrameInput* input);
+VcnEncStatus vcnenc_poll_complete(VcnEnc* enc, VcnEncPacket* outPacket);
+size_t vcnenc_inflight_count(const VcnEnc* enc);
+VcnLease vcnenc_active_lease(const VcnEnc* enc);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif  // VCNENC_VCNENC_H_

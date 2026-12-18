@@ -113,6 +113,51 @@ preflight() {
     CAN_INSTALL=0
   fi
 
+  # 3b. /usr/local/libexec ownership/permissions (VCNEncodeFix refuses non-root writable paths)
+  local d="/usr/local" unsafe="" fixable="" owner mode
+  while [[ $d != / ]]; do
+    if [[ -e $d || -L $d ]]; then
+      if [[ ! -d $d || -L $d ]]; then
+        unsafe="$d is not a folder"; break
+      fi
+      owner=$(/usr/bin/stat -f '%Su' "$d" 2>/dev/null)
+      mode=$(/usr/bin/stat -f '%Lp' "$d" 2>/dev/null)
+      if [[ $owner != root ]]; then
+        unsafe="$d belongs to $owner, not root (fix: sudo chown root:wheel $d)"; break
+      fi
+      if (( (8#${mode:-777} & 8#022) != 0 )); then
+        unsafe="$d is writable by non-root (mode $mode; fix: sudo chmod 755 $d)"; break
+      fi
+      if [[ $(/bin/ls -lde "$d" 2>/dev/null | head -1 | cut -c11) == "+" ]]; then
+        unsafe="$d has an ACL (fix: sudo chmod -N $d)"; break
+      fi
+    fi
+    d=${d:h}
+  done
+  if [[ -z $unsafe && ( -e /usr/local/libexec || -L /usr/local/libexec ) ]]; then
+    if [[ ! -d /usr/local/libexec || -L /usr/local/libexec ]]; then
+      unsafe="/usr/local/libexec is not a regular folder"
+    else
+      owner=$(/usr/bin/stat -f '%Su' /usr/local/libexec 2>/dev/null)
+      mode=$(/usr/bin/stat -f '%Lp' /usr/local/libexec 2>/dev/null)
+      if [[ $owner != root ]]; then
+        fixable="/usr/local/libexec belongs to $owner (will be set to root:wheel 755 on install)"
+      elif (( (8#${mode:-777} & 8#022) != 0 )); then
+        fixable="/usr/local/libexec mode is $mode (will be set to 755 on install)"
+      elif [[ $(/bin/ls -lde /usr/local/libexec 2>/dev/null | head -1 | cut -c11) == "+" ]]; then
+        fixable="/usr/local/libexec has an ACL (will be cleared on install)"
+      fi
+    fi
+  fi
+  if [[ -n $unsafe ]]; then
+    add_check enc-libexec "Service directory safe" fail "$unsafe"
+    CAN_INSTALL=0
+  elif [[ -n $fixable ]]; then
+    add_check enc-libexec "Service directory safe" warn "$fixable"
+  else
+    add_check enc-libexec "Service directory safe" ok "/usr/local/libexec owned by root"
+  fi
+
   # 4. Lilu (only the kext needs it)
   local lilu=$(/usr/sbin/kextstat -l -b as.vit9696.Lilu 2>/dev/null | awk '{print $7}' | tr -d '()')
   if [[ -n $lilu ]]; then
@@ -211,6 +256,13 @@ do_install() {
   [[ $EUID -eq 0 ]] || { echo "install must run as root" >&2; exit 1; }
   preflight
   [[ $CAN_INSTALL -eq 1 ]] || { echo "the encoding fix cannot be installed on this Mac (see the checks)" >&2; exit 2; }
+  # Safely harden /usr/local/libexec (non-recursive, regular directory only) so
+  # VCNEncodeFix's root LaunchDaemon check passes without touching subdirectories.
+  if [[ -d /usr/local/libexec && ! -L /usr/local/libexec ]]; then
+    /usr/sbin/chown root:wheel /usr/local/libexec || { echo "could not chown /usr/local/libexec to root:wheel" >&2; exit 1; }
+    /bin/chmod 755 /usr/local/libexec || { echo "could not chmod 755 /usr/local/libexec" >&2; exit 1; }
+    /bin/chmod -N /usr/local/libexec 2>/dev/null || true
+  fi
   local rc
   if [[ -n $EFI_ID ]]; then
     efi_open $EFI_ID || exit 1

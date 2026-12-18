@@ -29,8 +29,14 @@ xcrun clang "${TFLAGS[@]}" -I../vcnav1 -I../vcnvp9 -I../vcncommon colortest.c \
 for c in av1 vp9 jpeg; do
   xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcncommon -I../vcnjpeg plugintest.c \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
-    -framework VideoToolbox -o "${B}/plugintest-${c}"
+    -framework VideoToolbox -framework IOSurface -o "${B}/plugintest-${c}"
 done
+xcrun clang "${TFLAGS[@]}" -I../vcncommon pooltiletest.c \
+  -framework CoreFoundation -framework CoreMedia -framework CoreVideo \
+  -framework VideoToolbox -framework IOSurface -o "${B}/pooltiletest" \
+  2> "${B}/pooltile-build.txt" || { cat "${B}/pooltile-build.txt" >&2; exit 1; }
+grep -v -E "pointer not aligned in '_k(Base|Decoder)Class'|disabling chained fixups" \
+  "${B}/pooltile-build.txt" >&2 || true
 for c in mpeg2 vc1 mpeg4; do
   xcrun clang "${TFLAGS[@]}" -DTEST_${(U)c} -I../vcncommon -I../vcnlegacy plugintest.c \
     -framework CoreFoundation -framework CoreMedia -framework CoreVideo \

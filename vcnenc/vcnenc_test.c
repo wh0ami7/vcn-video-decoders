@@ -1,0 +1,413 @@
+// Host ASan/UBSan unit tests for vcnenc core and VTVideoEncoder plug-ins.
+
+#define VCNENC_TESTING 1
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Stand-in CoreMedia / VideoToolbox SPI for host testing without registering
+// real VideoToolbox sessions.
+typedef const void* CMBaseClassID;
+typedef struct OpaqueCMBaseObject* CMBaseObjectRef;
+typedef struct OpaqueVTVideoEncoder* VTVideoEncoderRef;
+typedef struct OpaqueVTEncoderSession* VTEncoderSessionRef;
+typedef struct OpaqueVTEncoderFrame* VTEncoderFrameRef;
+
+typedef struct {
+  const void* vtable;
+  uint8_t storage[64];
+} FakeCMObj;
+
+static int g_setAttrsCalls = 0;
+static int g_emittedFrames = 0;
+static OSStatus g_lastEmitStatus = noErr;
+static size_t g_lastEmitBytes = 0;
+
+static OSStatus CMDerivedObjectCreate(CFAllocatorRef alloc, const void* vtable,
+                                      CMBaseClassID cls, CMBaseObjectRef* out) {
+  (void)alloc;
+  (void)cls;
+  FakeCMObj* o = (FakeCMObj*)calloc(1, sizeof(*o));
+  if (!o) return kVTAllocationFailedErr;
+  o->vtable = vtable;
+  *out = (CMBaseObjectRef)o;
+  return noErr;
+}
+static void* CMBaseObjectGetDerivedStorage(CMBaseObjectRef obj) {
+  return ((FakeCMObj*)obj)->storage;
+}
+static CMBaseClassID VTVideoEncoderGetClassID(void) { return (CMBaseClassID)0x1; }
+static CMBaseObjectRef VTVideoEncoderGetCMBaseObject(VTVideoEncoderRef enc) {
+  return (CMBaseObjectRef)enc;
+}
+static OSStatus VTEncoderSessionSetPixelBufferAttributes(VTEncoderSessionRef s,
+                                                         CFDictionaryRef d) {
+  (void)s;
+  assert(d != NULL);
+  g_setAttrsCalls++;
+  return noErr;
+}
+static OSStatus VTEncoderSessionEmitEncodedFrame(VTEncoderSessionRef s,
+                                                 VTEncoderFrameRef f,
+                                                 OSStatus status,
+                                                 VTEncodeInfoFlags flags,
+                                                 CMSampleBufferRef sbuf) {
+  (void)s;
+  (void)f;
+  (void)flags;
+  g_emittedFrames++;
+  g_lastEmitStatus = status;
+  if (sbuf) {
+    CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
+    g_lastEmitBytes = bb ? CMBlockBufferGetDataLength(bb) : 0;
+  } else {
+    g_lastEmitBytes = 0;
+  }
+  return noErr;
+}
+
+#include "vtenc_plugin.h"
+
+// ---- Mock VCN backend capturing every submitted IB --------------------------
+
+typedef struct {
+  int submitCount;
+  int waitCount;
+  uint32_t lastInstance;
+  VcnChannelType lastChannel;
+  uint32_t lastSlot;
+  uint64_t lastFence;
+  uint32_t lastIb[VCNENC_IB_CAPACITY_DW];
+  size_t lastIbLen;
+  uint8_t fakeAnnexB[16];
+  bool destroyed;
+} MockBackend;
+
+static int mock_submit(void* ctx, uint32_t instance, VcnChannelType channel,
+                       uint32_t slotIndex, const uint32_t* ibDwords,
+                       size_t lenDw, uint64_t fenceSeq) {
+  MockBackend* m = (MockBackend*)ctx;
+  m->submitCount++;
+  m->lastInstance = instance;
+  m->lastChannel = channel;
+  m->lastSlot = slotIndex;
+  m->lastFence = fenceSeq;
+  assert(lenDw <= VCNENC_IB_CAPACITY_DW);
+  memcpy(m->lastIb, ibDwords, lenDw * sizeof(uint32_t));
+  m->lastIbLen = lenDw;
+  return 0;
+}
+
+static int mock_wait(void* ctx, uint32_t slotIndex, uint64_t fenceSeq,
+                     const uint8_t** outBs, size_t* outBytes) {
+  (void)slotIndex;
+  (void)fenceSeq;
+  MockBackend* m = (MockBackend*)ctx;
+  m->waitCount++;
+  m->fakeAnnexB[0] = 0;
+  m->fakeAnnexB[1] = 0;
+  m->fakeAnnexB[2] = 0;
+  m->fakeAnnexB[3] = 1;
+  m->fakeAnnexB[4] = 0x65;  // IDR NAL
+  *outBs = m->fakeAnnexB;
+  *outBytes = sizeof(m->fakeAnnexB);
+  return 0;
+}
+
+static void mock_destroy(void* ctx) { ((MockBackend*)ctx)->destroyed = true; }
+
+static VcnEncBackend make_backend(MockBackend* m, uint32_t pciId,
+                                  bool requireArm) {
+  VcnEncBackend b = {
+      .pciDeviceId = pciId,
+      .requireArming = requireArm,
+      .ctx = m,
+      .submitIb = mock_submit,
+      .waitFence = mock_wait,
+      .destroy = mock_destroy,
+  };
+  return b;
+}
+
+// Helper: find an IB packet by its type ID and return pointer to payload after
+// [size, type].
+static const uint32_t* find_ib_param(const uint32_t* ib, size_t lenDw,
+                                     uint32_t paramId) {
+  size_t i = 0;
+  // Skip unified-queue header if present.
+  if (lenDw >= 8 && ib[1] == VCN_IB_TYPE_SIGNATURE &&
+      ib[5] == VCN_IB_TYPE_ENGINE_INFO) {
+    i = 8;
+  }
+  while (i + 2 <= lenDw) {
+    uint32_t sizeBytes = ib[i];
+    uint32_t type = ib[i + 1];
+    if (sizeBytes < 8 || (sizeBytes % 4) != 0) break;
+    size_t dw = sizeBytes / 4u;
+    if (i + dw > lenDw) break;
+    if (type == paramId) return &ib[i + 2];
+    i += dw;
+  }
+  return NULL;
+}
+
+static bool has_ib_op(const uint32_t* ib, size_t lenDw, uint32_t opCode) {
+  return find_ib_param(ib, lenDw, opCode) != NULL;
+}
+
+static void test_h264_llrc_and_dynamic_rc(void) {
+  MockBackend m;
+  memset(&m, 0, sizeof(m));
+  VcnEncConfig cfg;
+  vcnenc_config_init(&cfg, VCNENC_CODEC_H264, 1920, 1080);
+  cfg.rcMode = VCNENC_RC_LLRC_CBR;
+  cfg.targetBitrateBps = 6000000u;
+  cfg.fpsNum = 60u;
+  cfg.fpsDen = 1u;
+  cfg.preset = VCNENC_PRESET_SPEED;
+
+  VcnEncBackend b = make_backend(&m, 0x73BFu, false);
+  VcnEnc* enc = NULL;
+  assert(vcnenc_create(&cfg, &b, &enc) == VCNENC_OK);
+
+  // LLRC must schedule on the LLQ channel.
+  assert(vcnenc_active_lease(enc).channel == VCN_CHAN_ENC_LLQ);
+
+  VcnEncFrameInput in;
+  memset(&in, 0, sizeof(in));
+  in.lumaGpuAddr = 0x10000000ULL;
+  in.chromaGpuAddr = 0x10200000ULL;
+  in.lumaPitchBytes = 1920u;
+  in.chromaPitchBytes = 1920u;
+  in.alignedHeight = 1088u;
+  in.ptsValue = 0;
+  in.ptsTimescale = 60;
+  in.durValue = 1;
+  in.durTimescale = 60;
+
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_OK);
+  assert(m.lastChannel == VCN_CHAN_ENC_LLQ);
+
+  // Verify RC_SESSION_INIT (CBR), RC_LAYER_INIT (1-frame VBV = 100000 bits,
+  // llrc_flag=1), RC_PER_PICTURE (enforceHrd=1, filler=0, skip=0), SPEED op.
+  const uint32_t* rcSess =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_RATE_CONTROL_SESSION_INIT);
+  assert(rcSess && rcSess[0] == RENCODE_RATE_CONTROL_METHOD_CBR);
+
+  const uint32_t* rcLayer =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_RATE_CONTROL_LAYER_INIT);
+  assert(rcLayer);
+  assert(rcLayer[0] == 6000000u);  // target
+  assert(rcLayer[1] == 6000000u);  // peak == target for CBR
+  assert(rcLayer[4] == 100000u);   // 1-frame VBV at 6 Mbps / 60 fps
+  assert(rcLayer[8] == 1u);        // llrc_flag
+
+  const uint32_t* rcPic =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_RATE_CONTROL_PER_PICTURE);
+  assert(rcPic);
+  assert(rcPic[6] == 0u);  // skip disabled
+  assert(rcPic[7] == 1u);  // enforceHrd enabled
+  assert(rcPic[8] == 0u);  // filler disabled for LLRC
+
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_INITIALIZE));
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_SET_SPEED_ENCODING_MODE));
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_ENCODE));
+
+  // Submit 2nd frame with dynamic bitrate change -> triggers OP_INIT_RC again.
+  assert(vcnenc_set_bitrate(enc, 9000000u, 9000000u) == VCNENC_OK);
+  in.ptsValue = 1;
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_OK);
+  assert(vcnenc_inflight_count(enc) == 2u);
+  assert(!has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_INITIALIZE));
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_INIT_RC));
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_INIT_RC_VBV_BUFFER_LEVEL));
+  rcLayer = find_ib_param(m.lastIb, m.lastIbLen,
+                          RENCODE_IB_PARAM_RATE_CONTROL_LAYER_INIT);
+  assert(rcLayer && rcLayer[0] == 9000000u && rcLayer[4] == 150000u);
+
+  // 3rd frame while 2 slots full returns BUSY.
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_ERR_BUSY);
+
+  // Drain both slots in submission order.
+  VcnEncPacket p0, p1;
+  assert(vcnenc_poll_complete(enc, &p0) == VCNENC_OK);
+  assert(p0.frameNumber == 0u && p0.isKeyFrame && p0.slotIndex == 0u);
+  assert(vcnenc_poll_complete(enc, &p1) == VCNENC_OK);
+  assert(p1.frameNumber == 1u && !p1.isKeyFrame && p1.slotIndex == 1u);
+  assert(vcnenc_inflight_count(enc) == 0u);
+
+  // H.264 10-bit must be refused.
+  cfg.tenBit = true;
+  VcnEnc* bad = NULL;
+  assert(vcnenc_create(&cfg, &b, &bad) == VCNENC_ERR_UNSUPPORTED);
+
+  vcnenc_destroy(enc);
+  assert(m.destroyed);
+}
+
+static void test_hevc10_gt4k_and_wake_recovery(void) {
+  MockBackend m;
+  memset(&m, 0, sizeof(m));
+  VcnEncConfig cfg;
+  vcnenc_config_init(&cfg, VCNENC_CODEC_HEVC, 5120, 2880);
+  cfg.tenBit = true;
+  cfg.hdrPqBt2020 = true;
+  cfg.preset = VCNENC_PRESET_QUALITY;
+  cfg.hevcDeblockCbQpOffset = -2;
+  cfg.hevcDeblockCrQpOffset = 3;
+
+  // VCN 2.0 (Navi 10) must reject >4096 wide encode.
+  VcnEncBackend bN10 = make_backend(&m, 0x731Fu, false);
+  VcnEnc* bad = NULL;
+  assert(vcnenc_create(&cfg, &bN10, &bad) == VCNENC_ERR_UNSUPPORTED);
+
+  // VCN 3.0 (Navi 21) accepts 5120x2880 (and 7680x4320) HEVC 10-bit P010.
+  VcnEncBackend b = make_backend(&m, 0x73BFu, false);
+  VcnEnc* enc = NULL;
+  assert(vcnenc_create(&cfg, &b, &enc) == VCNENC_OK);
+  assert(vcnenc_active_lease(enc).channel == VCN_CHAN_UNIFIED);
+
+  VcnEncFrameInput in;
+  memset(&in, 0, sizeof(in));
+  in.lumaGpuAddr = 0x20000000ULL;
+  in.chromaGpuAddr = 0x22000000ULL;
+  in.lumaPitchBytes = 10240u;  // 5120 * 2 bytes (P010)
+  in.chromaPitchBytes = 10240u;
+  in.alignedHeight = 2880u;
+  in.ptsValue = 0;
+  in.ptsTimescale = 30;
+
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_OK);
+  // Verify unified-queue signature & checksum on submitted IB.
+  assert(m.lastIb[1] == VCN_IB_TYPE_SIGNATURE);
+  assert(m.lastIb[2] == vcn_uq_compute_checksum(&m.lastIb[4], m.lastIb[3]));
+
+  // Verify 10-bit P010 input/output formats & PQ/BT.2020 color volume.
+  const uint32_t* inFmt =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_INPUT_FORMAT);
+  assert(inFmt);
+  assert(inFmt[0] == RENCODE_COLOR_VOLUME_G2084_BT2020);
+  assert(inFmt[5] == RENCODE_COLOR_BIT_DEPTH_10_BIT);
+  assert(inFmt[6] == RENCODE_COLOR_PACKING_FORMAT_P010);
+
+  const uint32_t* outFmt =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_OUTPUT_FORMAT);
+  assert(outFmt && outFmt[3] == RENCODE_COLOR_BIT_DEPTH_10_BIT);
+
+  // Verify HEVC deblocking Cb/Cr QP offsets.
+  const uint32_t* deblock = find_ib_param(
+      m.lastIb, m.lastIbLen, RENCODE_HEVC_IB_PARAM_DEBLOCKING_FILTER);
+  assert(deblock);
+  assert(deblock[0] == 1u);
+  assert((int32_t)deblock[4] == -2);
+  assert((int32_t)deblock[5] == 3);
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_SET_QUALITY_ENCODING_MODE));
+
+  VcnEncPacket pkt;
+  assert(vcnenc_poll_complete(enc, &pkt) == VCNENC_OK);
+  assert(pkt.isKeyFrame && !pkt.wasWakeRecovery);
+
+  // Trigger wake -> next frame must force IDR + full session re-init!
+  vcnenc_notify_wake(enc);
+  in.ptsValue = 1;
+  in.forceKeyFrame = false;
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_OK);
+  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_INITIALIZE));
+  assert(vcnenc_poll_complete(enc, &pkt) == VCNENC_OK);
+  assert(pkt.isKeyFrame && pkt.wasWakeRecovery);
+
+  vcnenc_destroy(enc);
+}
+
+static void test_vt_plugin_lifecycle(void) {
+  MockBackend m;
+  memset(&m, 0, sizeof(m));
+  VcnEncBackend b = make_backend(&m, 0x73BFu, false);
+
+  VTVideoEncoderRef enc = NULL;
+  assert(vtenc_create_common(VCNENC_CODEC_HEVC, kCMVideoCodecType_HEVC,
+                             "Test HEVC VCN", kCMVideoCodecType_H264, NULL, &b,
+                             &enc) == kVTCouldNotFindVideoEncoderErr);
+
+  assert(vtenc_create_common(VCNENC_CODEC_HEVC, kCMVideoCodecType_HEVC,
+                             "Test HEVC VCN", kCMVideoCodecType_HEVC, NULL, &b,
+                             &enc) == noErr);
+  assert(enc != NULL);
+
+  FakeCMObj* fobj = (FakeCMObj*)enc;
+  const VTVideoEncoderVTable* vt = (const VTVideoEncoderVTable*)fobj->vtable;
+
+  // Check supported properties dictionary.
+  CFDictionaryRef sup = NULL;
+  assert(vt->encoderClass->copySupportedPropertyDictionary(enc, &sup) == noErr);
+  assert(sup != NULL);
+  assert(CFDictionaryContainsKey(
+      sup, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder));
+  assert(CFDictionaryContainsKey(
+      sup, kVCNProp_EnableLowLatencyRateControl));
+  assert(CFDictionaryContainsKey(sup, kVCNProp_DeblockCbQpOffset));
+  CFRelease(sup);
+
+  // Set HEVC Main10 + bitrate + deblocking offsets before beginSession/prepare.
+  assert(vt->baseClass->setProperty((CMBaseObjectRef)enc,
+                                    kVTCompressionPropertyKey_ProfileLevel,
+                                    kVTProfileLevel_HEVC_Main10_AutoLevel) ==
+         noErr);
+  int32_t br = 12000000;
+  CFNumberRef cfBr = CFNumberCreate(NULL, kCFNumberSInt32Type, &br);
+  assert(vt->baseClass->setProperty((CMBaseObjectRef)enc,
+                                    kVTCompressionPropertyKey_AverageBitRate,
+                                    cfBr) == noErr);
+  CFRelease(cfBr);
+
+  // Hardware acceleration read-only property returns true.
+  CFBooleanRef hw = NULL;
+  assert(vt->baseClass->copyProperty(
+             (CMBaseObjectRef)enc,
+             kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+             NULL, &hw) == noErr);
+  assert(hw == kCFBooleanTrue);
+
+  // beginSession + prepareToEncodeFrames + encode 3 frames + completeFrames.
+  g_setAttrsCalls = 0;
+  g_emittedFrames = 0;
+  assert(vt->encoderClass->beginSession(enc, (VTEncoderSessionRef)0x1234, NULL,
+                                        NULL) == noErr);
+  assert(g_setAttrsCalls == 1);
+  assert(vt->encoderClass->prepareToEncodeFrames(enc) == noErr);
+
+  CVPixelBufferRef pb = NULL;
+  assert(CVPixelBufferCreate(NULL, 64, 64,
+                             kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                             NULL, &pb) == kCVReturnSuccess);
+  for (int i = 0; i < 3; i++) {
+    VTEncodeInfoFlags info = 0;
+    assert(vt->encoderClass->encodeFrame(enc, (VTEncoderFrameRef)(uintptr_t)(i + 1),
+                                         pb, NULL, &info, CMTimeMake(i, 30),
+                                         CMTimeMake(1, 30)) == noErr);
+    assert((info & kVTEncodeInfo_Asynchronous) != 0);
+  }
+  assert(vt->encoderClass->completeFrames(enc, kCMTimeInvalid) == noErr);
+  assert(g_emittedFrames == 3);
+  assert(g_lastEmitStatus == noErr && g_lastEmitBytes == 16);
+
+  // Invalidate + finalize cleanly.
+  assert(vt->baseClass->invalidate((CMBaseObjectRef)enc) == noErr);
+  vt->baseClass->finalize((CMBaseObjectRef)enc);
+  free(fobj);
+  CVPixelBufferRelease(pb);
+}
+
+int main(void) {
+  test_h264_llrc_and_dynamic_rc();
+  test_hevc10_gt4k_and_wake_recovery();
+  test_vt_plugin_lifecycle();
+  printf("PASS vcnenc_test\n");
+  return 0;
+}

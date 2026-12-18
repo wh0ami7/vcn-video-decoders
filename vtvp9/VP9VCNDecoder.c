@@ -13,6 +13,7 @@
 
 #include "../vcncommon/vtcolor.h"
 #include "../vcncommon/vtglobal.h"
+#include "../vcncommon/vtpool.h"
 #include "../vcnvp9/vcnvp9.h"
 
 // ---- private CoreMedia / VideoToolbox plugin SPI
@@ -73,6 +74,8 @@ extern OSStatus VTDecoderSessionSetPixelBufferAttributes(VTVideoDecoderSession,
 // retained).
 extern CFDictionaryRef VTDecoderSessionGetDestinationPixelBufferAttributes(
     VTVideoDecoderSession);
+extern CVPixelBufferPoolRef VTDecoderSessionGetPixelBufferPool(
+    VTVideoDecoderSession);
 extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession,
                                                  VTVideoDecoderFrame, OSStatus,
                                                  VTDecodeInfoFlags,
@@ -90,6 +93,10 @@ extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession,
 // closed, and emit nothing.
 typedef struct {
   VTVideoDecoderSession session;
+  CVPixelBufferPoolRef vtPool;
+  bool vtPoolCompatible;
+  bool realTime;
+  uint32_t minPoolBuffers;
   VcnVP9* vcn;
   int32_t width, height;
   bool tenBit;
@@ -194,6 +201,7 @@ static void state_release(State* s) {
   if (__atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL)) return;
   end_session(s, "finalized");  // finalize ended it already: only the format
   if (s->lastFrame) CVPixelBufferRelease(s->lastFrame);
+  if (s->vtPool) CVPixelBufferPoolRelease(s->vtPool);
   if (s->queue) dispatch_release(s->queue);
   if (s->slots) dispatch_release(s->slots);
   pthread_mutex_destroy(&s->lock);
@@ -340,11 +348,59 @@ static OSStatus base_copy_property(CMBaseObjectRef obj, CFStringRef key,
     *(CFTypeRef*)out = CFRetain(kCFBooleanTrue);
     return noErr;
   }
+  if (CFEqual(key, kVTDecompressionPropertyKey_ThreadCount)) {
+    int32_t one = 1;
+    *(CFTypeRef*)out = CFNumberCreate(alloc, kCFNumberSInt32Type, &one);
+    return *(CFTypeRef*)out ? noErr : kVTAllocationFailedErr;
+  }
+  Storage* st = CMBaseObjectGetDerivedStorage(obj);
+  State* s = st ? __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) : NULL;
+  if (!s) return kVTPropertyNotSupportedErr;
+  if (CFEqual(key, kVTDecompressionPropertyKey_RealTime)) {
+    pthread_mutex_lock(&s->meta);
+    bool rt = s->realTime;
+    pthread_mutex_unlock(&s->meta);
+    *(CFTypeRef*)out = CFRetain(rt ? kCFBooleanTrue : kCFBooleanFalse);
+    return noErr;
+  }
+  if (CFEqual(key,
+              kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount)) {
+    pthread_mutex_lock(&s->meta);
+    int32_t cnt = (int32_t)s->minPoolBuffers;
+    pthread_mutex_unlock(&s->meta);
+    *(CFTypeRef*)out = CFNumberCreate(alloc, kCFNumberSInt32Type, &cnt);
+    return *(CFTypeRef*)out ? noErr : kVTAllocationFailedErr;
+  }
   return kVTPropertyNotSupportedErr;
 }
 
 static OSStatus base_set_property(CMBaseObjectRef obj, CFStringRef key,
                                   CFTypeRef value) {
+  if (!key) return kVTParameterErr;
+  Storage* st = CMBaseObjectGetDerivedStorage(obj);
+  State* s = st ? __atomic_load_n(&st->state, __ATOMIC_ACQUIRE) : NULL;
+  if (!s) return kVTInvalidSessionErr;
+  if (CFEqual(key, kVTDecompressionPropertyKey_RealTime)) {
+    if (!value || CFGetTypeID(value) != CFBooleanGetTypeID())
+      return kVTParameterErr;
+    pthread_mutex_lock(&s->meta);
+    s->realTime = CFBooleanGetValue((CFBooleanRef)value);
+    pthread_mutex_unlock(&s->meta);
+    return noErr;
+  }
+  if (CFEqual(key,
+              kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount)) {
+    int32_t cnt = 0;
+    if (!value || CFGetTypeID(value) != CFNumberGetTypeID() ||
+        !CFNumberGetValue((CFNumberRef)value, kCFNumberSInt32Type, &cnt) ||
+        cnt < 0) {
+      return kVTParameterErr;
+    }
+    pthread_mutex_lock(&s->meta);
+    s->minPoolBuffers = (uint32_t)cnt;
+    pthread_mutex_unlock(&s->meta);
+    return noErr;
+  }
   return kVTPropertyNotSupportedErr;
 }
 
@@ -418,16 +474,38 @@ static OSStatus start_session(State* s, VTVideoDecoderSession session,
     return kVTAllocationFailedErr;
   }
   vcnvp9_set_global_surfaces(vcn, global);
-  VTDecoderSessionSetPixelBufferAttributes(session, attrs);
+  if (session) VTDecoderSessionSetPixelBufferAttributes(session, attrs);
   CFRelease(attrs);
+  CVPixelBufferPoolRef vtPool =
+      session ? VTDecoderSessionGetPixelBufferPool(session) : NULL;
+  bool vtPoolOk = false;
+  if (vtPool) {
+    VcnPoolSpec poolSpec = {
+        .width = (uint32_t)width,
+        .height = (uint32_t)height,
+        .tenBit = tenBit,
+        .wantGlobal = global,
+        .requirePortraitPitchGeHeight = false,
+    };
+    CVPixelBufferRef probe = vcn_pool_try_create_buffer(vtPool, &poolSpec);
+    if (probe) {
+      vtPoolOk = true;
+      CVPixelBufferRelease(probe);
+    }
+    CVPixelBufferPoolRetain(vtPool);
+  }
   pthread_mutex_lock(&s->lock);
   if (__atomic_load_n(&s->invalidated, __ATOMIC_RELAXED)) {
     // Invalidated while the session was being made: nothing may stay open.
     pthread_mutex_unlock(&s->lock);
+    if (vtPool) CVPixelBufferPoolRelease(vtPool);
     vcnvp9_destroy(vcn);
     return kVTInvalidSessionErr;
   }
   end_session(s, "replaced by a new start");  // a start that ran alongside
+  if (s->vtPool) CVPixelBufferPoolRelease(s->vtPool);
+  s->vtPool = vtPool;
+  s->vtPoolCompatible = vtPoolOk;
   s->vcn = vcn;
   s->st_frame_ms = 0;  // a new stream: learn its frame time again
   s->st_last_pts = kCMTimeInvalid;
@@ -689,21 +767,9 @@ static OSStatus dec_decode_frame(VTVideoDecoderRef dec,
 
 static OSStatus dec_copy_supported_properties(VTVideoDecoderRef dec,
                                               CFDictionaryRef* out) {
+  (void)dec;
   if (!out) return kVTParameterErr;
-  *out = NULL;
-  const void* k[] = {kVTPropertyTypeKey, kVTPropertyReadWriteStatusKey};
-  const void* v[] = {kVTPropertyType_Boolean,
-                     kVTPropertyReadWriteStatus_ReadOnly};
-  CFDictionaryRef hw =
-      CFDictionaryCreate(NULL, k, v, 2, &kCFTypeDictionaryKeyCallBacks,
-                         &kCFTypeDictionaryValueCallBacks);
-  if (!hw) return kVTAllocationFailedErr;
-  const void* keys[] = {
-      kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder};
-  const void* vals[] = {hw};
-  *out = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks,
-                            &kCFTypeDictionaryValueCallBacks);
-  CFRelease(hw);
+  *out = vcn_copy_decoder_supported_properties(false);
   return *out ? noErr : kVTAllocationFailedErr;
 }
 

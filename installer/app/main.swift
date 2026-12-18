@@ -548,8 +548,8 @@ final class EncodeEngine: ObservableObject {
   }
   private var enginePath: String { resDir + "/encode-engine.sh" }
 
-  func recheck() {
-    phase = .checking
+  func recheck(preservePhase: Bool = false) {
+    if !preservePhase { phase = .checking }
     DispatchQueue.global().async {
       let p = Process()
       p.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -565,7 +565,9 @@ final class EncodeEngine: ObservableObject {
       let pre = try? JSONDecoder().decode(EncodePreflight.self, from: out)
       DispatchQueue.main.async {
         self.pre = pre
-        self.phase = pre == nil ? .failed("Could not read the encoding fix preflight.") : .idle
+        if !preservePhase {
+          self.phase = pre == nil ? .failed("Could not read the encoding fix preflight.") : .idle
+        }
       }
     }
   }
@@ -600,7 +602,7 @@ final class EncodeEngine: ObservableObject {
         } else {
           self.phase = .failed(msg)
         }
-        self.recheck()
+        self.recheck(preservePhase: true)
       }
     }
   }
