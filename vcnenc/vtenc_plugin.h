@@ -59,6 +59,16 @@ typedef struct {
   OSStatus (*copySerializableProperties)(VTVideoEncoderRef, CFAllocatorRef,
                                          CFDictionaryRef* outDict);
   OSStatus (*prepareToEncodeFrames)(VTVideoEncoderRef);
+  // Reserved v2 slots (+0x3C .. +0x84, 10 pointers = 80 bytes).
+  void* reservedV2[10];
+  // Version 3 HEIF/HEIC hardware tiled encode slots (verified against macOS
+  // VideoToolbox VTTileCompressionSession dispatch offsets).
+  OSStatus (*prepareToEncodeTiles)(VTVideoEncoderRef, Boolean);
+  OSStatus (*encodeTile)(VTVideoEncoderRef, VTEncoderFrameRef,
+                         CVImageBufferRef tileBuffer,
+                         CFDictionaryRef tileProperties,
+                         VTEncodeInfoFlags* infoFlagsOut);
+  OSStatus (*completeTiles)(VTVideoEncoderRef);
 } VTVideoEncoderClass;
 #pragma pack(pop)
 
@@ -85,6 +95,17 @@ _Static_assert(__builtin_offsetof(VTVideoEncoderClass,
 _Static_assert(__builtin_offsetof(VTVideoEncoderClass,
                                   prepareToEncodeFrames) == 0x34,
                "prepareToEncodeFrames offset");
+_Static_assert(__builtin_offsetof(VTVideoEncoderClass,
+                                  prepareToEncodeTiles) == 0x8C,
+               "prepareToEncodeTiles offset");
+_Static_assert(__builtin_offsetof(VTVideoEncoderClass, encodeTile) == 0x94,
+               "encodeTile offset");
+_Static_assert(__builtin_offsetof(VTVideoEncoderClass, completeTiles) == 0x9C,
+               "completeTiles offset");
+
+extern OSStatus VTMultiPassStorageSetDataAtTimeStamp(
+    VTMultiPassStorageRef storage, uint32_t dataType, CMTime timeStamp,
+    CFDataRef data) __attribute__((weak_import));
 
 #ifndef VCNENC_TESTING
 extern OSStatus CMDerivedObjectCreate(CFAllocatorRef, const void* vtable,
@@ -105,6 +126,9 @@ extern OSStatus VTEncoderSessionEmitEncodedFrame(VTEncoderSessionRef,
 #define kVCNProp_EnableLowLatencyRateControl CFSTR("EnableLowLatencyRateControl")
 #define kVCNProp_DeblockCbQpOffset CFSTR("VCNHEVCDeblockCbQpOffset")
 #define kVCNProp_DeblockCrQpOffset CFSTR("VCNHEVCDeblockCrQpOffset")
+#define kVCNProp_TileEncoderSupported CFSTR("TileEncoderSupported")
+#define kVCNProp_MultiPassStorage CFSTR("MultiPassStorage")
+#define kVCNProp_MultiPassPhase CFSTR("VCNMultiPassPhase")
 
 typedef struct {
   VcnEncCodec codec;
@@ -116,7 +140,12 @@ typedef struct {
   VcnEncBackend backend;
   bool hasBackend;
   bool prepared;
+  bool tileMode;
   bool invalidated;
+  VTMultiPassStorageRef multiPassStorage;
+  VcnEncMultiPassPlan multiPassPlan;
+  size_t pass2Cursor;
+  uint32_t tilesEncoded;
   pthread_mutex_t lock;
   dispatch_queue_t queue;
 } VcnVTEncState;
@@ -199,6 +228,25 @@ static void vtenc_emit_packet(VcnVTEncState* s, const VcnEncPacket* pkt) {
     VTEncoderSessionEmitEncodedFrame(s->session, frameHandle,
                                      kVTVideoEncoderMalfunctionErr, 0, NULL);
     return;
+  }
+
+  // In Pass 1, record cleanroom frame stats into the in-memory plan and (when
+  // present) into VideoToolbox's VTMultiPassStorageRef.
+  if (s->cfg.multiPassPhase == VCNENC_MP_PASS1) {
+    VcnEncPass1Record rec;
+    vcnenc_packet_to_pass1_record(pkt, &rec);
+    (void)vcnenc_mp_plan_add(&s->multiPassPlan, &rec);
+    if (s->multiPassStorage && VTMultiPassStorageSetDataAtTimeStamp) {
+      CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8*)&rec,
+                                    (CFIndex)sizeof(rec));
+      if (data) {
+        CMTime ts = CMTimeMake(pkt->ptsValue,
+                               pkt->ptsTimescale ? pkt->ptsTimescale : 1);
+        (void)VTMultiPassStorageSetDataAtTimeStamp(
+            s->multiPassStorage, VCNENC_MP_MAGIC, ts, data);
+        CFRelease(data);
+      }
+    }
   }
 
   CMSampleBufferRef sbuf = NULL;
@@ -309,6 +357,33 @@ static OSStatus vtenc_apply_property_locked(VcnVTEncState* s, CFStringRef key,
     s->cfg.hevcDeblockCrQpOffset = i32;
     return noErr;
   }
+  if (CFEqual(key, kVCNProp_MultiPassStorage)) {
+    if (s->multiPassStorage) {
+      CFRelease(s->multiPassStorage);
+      s->multiPassStorage = NULL;
+    }
+    if (val) {
+      s->multiPassStorage = (VTMultiPassStorageRef)CFRetain(val);
+      if (s->cfg.multiPassPhase == VCNENC_MP_OFF) {
+        s->cfg.multiPassPhase = VCNENC_MP_PASS1;
+      }
+    } else {
+      s->cfg.multiPassPhase = VCNENC_MP_OFF;
+    }
+    return noErr;
+  }
+  if (CFEqual(key, kVCNProp_MultiPassPhase)) {
+    if (!vtenc_cf_get_int32(val, &i32) || i32 < 0 || i32 > 2)
+      return kVTParameterErr;
+    s->cfg.multiPassPhase = (VcnEncMultiPassPhase)i32;
+    if (s->cfg.multiPassPhase == VCNENC_MP_PASS2) {
+      s->pass2Cursor = 0;
+    }
+    if (s->enc) {
+      (void)vcnenc_set_multipass_phase(s->enc, s->cfg.multiPassPhase);
+    }
+    return noErr;
+  }
   return kVTPropertyNotSupportedErr;
 }
 
@@ -336,6 +411,11 @@ static void vtenc_base_finalize(CMBaseObjectRef obj) {
     vcnenc_destroy(s->enc);
     s->enc = NULL;
   }
+  if (s->multiPassStorage) {
+    CFRelease(s->multiPassStorage);
+    s->multiPassStorage = NULL;
+  }
+  vcnenc_mp_plan_free(&s->multiPassPlan);
   if (s->queue) dispatch_release(s->queue);
   pthread_mutex_destroy(&s->lock);
   free(s);
@@ -514,6 +594,21 @@ static OSStatus vtenc_encode_frame(VTVideoEncoderRef enc,
     }
   }
 
+  // In Pass 2, apply the cleanroom rate-distortion budget decision for this
+  // frame before submitting its VCN encode IB.
+  if (s->cfg.multiPassPhase == VCNENC_MP_PASS2) {
+    VcnEncPass2Decision dec;
+    if (vcnenc_mp_plan_decide(&s->multiPassPlan, s->pass2Cursor,
+                              s->cfg.targetBitrateBps, s->cfg.peakBitrateBps,
+                              &dec)) {
+      (void)vcnenc_set_bitrate(s->enc, dec.targetBitrateBps,
+                               dec.peakBitrateBps);
+      (void)vcnenc_set_qp(s->enc, dec.qpInit, dec.qpInit);
+      if (dec.forceKeyFrame) in.forceKeyFrame = true;
+    }
+    s->pass2Cursor++;
+  }
+
   VcnEncStatus st = vcnenc_submit_frame(s->enc, &in);
   pthread_mutex_unlock(&s->lock);
   if (st != VCNENC_OK) return kVTVideoEncoderMalfunctionErr;
@@ -530,6 +625,62 @@ static OSStatus vtenc_complete_frames(VTVideoEncoderRef enc,
   vtenc_drain_locked(s);
   pthread_mutex_unlock(&s->lock);
   return noErr;
+}
+
+// ---- Version 3 HEIF/HEIC hardware tiled encode callbacks --------------------
+
+static OSStatus vtenc_prepare_to_encode_tiles(VTVideoEncoderRef enc,
+                                              Boolean tileEncode) {
+  VcnVTEncState* s = vtenc_state_of(enc);
+  if (!s) return kVTInvalidSessionErr;
+  if (s->codec != VCNENC_CODEC_HEVC) return kVTPropertyNotSupportedErr;
+  pthread_mutex_lock(&s->lock);
+  if (s->invalidated) {
+    pthread_mutex_unlock(&s->lock);
+    return kVTInvalidSessionErr;
+  }
+  s->tileMode = (tileEncode != 0);
+  s->cfg.stillImageTileMode = true;
+  s->cfg.gopLength = 1u;
+  s->cfg.rcMode = VCNENC_RC_CQP;
+  s->tilesEncoded = 0u;
+  OSStatus r = vtenc_prepare_locked(s);
+  pthread_mutex_unlock(&s->lock);
+  return r;
+}
+
+static OSStatus vtenc_encode_tile(VTVideoEncoderRef enc,
+                                  VTEncoderFrameRef tileHandle,
+                                  CVImageBufferRef tileBuffer,
+                                  CFDictionaryRef tileProperties,
+                                  VTEncodeInfoFlags* infoFlagsOut) {
+  if (infoFlagsOut) *infoFlagsOut = 0;
+  VcnVTEncState* s = vtenc_state_of(enc);
+  if (!s || !tileBuffer) return kVTParameterErr;
+  if (s->codec != VCNENC_CODEC_HEVC) return kVTPropertyNotSupportedErr;
+
+  pthread_mutex_lock(&s->lock);
+  if (s->invalidated) {
+    pthread_mutex_unlock(&s->lock);
+    return kVTInvalidSessionErr;
+  }
+  if (!s->tileMode) {
+    s->tileMode = true;
+    s->cfg.stillImageTileMode = true;
+    s->cfg.gopLength = 1u;
+    s->cfg.rcMode = VCNENC_RC_CQP;
+  }
+  uint32_t tileIdx = s->tilesEncoded++;
+  pthread_mutex_unlock(&s->lock);
+
+  // Encode each still-image tile as an independent intra HEVC picture.
+  return vtenc_encode_frame(enc, tileHandle, tileBuffer, tileProperties,
+                            infoFlagsOut, CMTimeMake((int64_t)tileIdx, 1),
+                            CMTimeMake(1, 1));
+}
+
+static OSStatus vtenc_complete_tiles(VTVideoEncoderRef enc) {
+  return vtenc_complete_frames(enc, kCMTimeInvalid);
 }
 
 static CFDictionaryRef vtenc_prop_desc(CFStringRef type, CFStringRef rw) {
@@ -579,9 +730,12 @@ static OSStatus vtenc_copy_supported_properties(VTVideoEncoderRef enc,
   CFDictionarySetValue(d, kVCNProp_EnableLowLatencyRateControl,
                        rwBool);
   CFDictionarySetValue(d, kVCNProp_PresetMode, rwNum);
+  CFDictionarySetValue(d, kVCNProp_MultiPassStorage, rwStr);
+  CFDictionarySetValue(d, kVCNProp_MultiPassPhase, rwNum);
   if (s->codec == VCNENC_CODEC_HEVC) {
     CFDictionarySetValue(d, kVCNProp_DeblockCbQpOffset, rwNum);
     CFDictionarySetValue(d, kVCNProp_DeblockCrQpOffset, rwNum);
+    CFDictionarySetValue(d, kVCNProp_TileEncoderSupported, roBool);
   }
 
   CFRelease(roBool);
@@ -650,7 +804,7 @@ static const VTEncCMBaseClass kVTEncBaseClass = {
 };
 
 static const VTVideoEncoderClass kVTEncEncoderClass = {
-    .version = 1,
+    .version = 3,
     .beginSession = vtenc_begin_session,
     .encodeFrame = vtenc_encode_frame,
     .completeFrames = vtenc_complete_frames,
@@ -658,6 +812,9 @@ static const VTVideoEncoderClass kVTEncEncoderClass = {
     .setProperties = vtenc_set_properties,
     .copySerializableProperties = vtenc_copy_serializable_properties,
     .prepareToEncodeFrames = vtenc_prepare_to_encode,
+    .prepareToEncodeTiles = vtenc_prepare_to_encode_tiles,
+    .encodeTile = vtenc_encode_tile,
+    .completeTiles = vtenc_complete_tiles,
 };
 
 static const VTVideoEncoderVTable kVTEncVTable = {
@@ -689,6 +846,7 @@ static OSStatus vtenc_create_common(VcnEncCodec codec, FourCharCode expected,
   s->fourcc = expected;
   s->name = name;
   vcnenc_config_init(&s->cfg, codec, 1920u, 1080u);
+  vcnenc_mp_plan_init(&s->multiPassPlan);
   if (optionalBackend) {
     s->backend = *optionalBackend;
     s->hasBackend = true;

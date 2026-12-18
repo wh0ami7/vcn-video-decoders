@@ -137,6 +137,8 @@ static inline CFDictionaryRef vcn_copy_decoder_supported_properties(
       dict, kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
       rwNum);
   CFDictionarySetValue(dict, kVTDecompressionPropertyKey_ThreadCount, roNum);
+  CFDictionarySetValue(dict, CFSTR("PropagatePerFrameHDRDisplayMetadata"),
+                       rwBool);
   if (supportsTiles) {
     CFDictionarySetValue(dict, CFSTR("TileDecoderSupported"), roBool);
   }

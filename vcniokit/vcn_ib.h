@@ -66,6 +66,20 @@ bool vcn_enc_build_create_ib(VcnIbWriter* w, uint32_t sessionHandle,
 bool vcn_enc_build_destroy_ib(VcnIbWriter* w, uint32_t sessionHandle,
                               uint64_t sessionCtxAddr, bool unifiedQueue);
 
+// Cleanroom AMD VCN 2.0/3.0 JPEG PACKETJ helpers (Linux amdgpu jpeg_v2_0.h /
+// jpeg_v3_0.c, MIT License).
+enum {
+  VCN_JPEG_PACKETJ_TYPE0 = 0u,  // direct register write
+  VCN_JPEG_PACKETJ_TYPE3 = 3u,  // conditional/nop
+  VCN_JPEG_PACKETJ_TYPE6 = 6u,  // NOP / pad
+  VCN_JPEG_REG_PITCH_INTERNAL = 0x401Fu,
+};
+uint32_t vcn_jpeg_make_packetj_hdr(uint32_t regOffset, uint32_t type,
+                                   uint32_t cond, uint32_t count);
+bool vcn_jpeg_emit_reg_write(VcnIbWriter* w, uint32_t regOffset,
+                             uint32_t value);
+bool vcn_jpeg_emit_nop(VcnIbWriter* w, uint32_t countDw);
+
 #ifdef __cplusplus
 }
 #endif

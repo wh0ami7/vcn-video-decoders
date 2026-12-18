@@ -13,6 +13,7 @@ int vcniokit_gpu_armed = 0;
 struct VcnIOKitClient {
   VcnIOKitTransport transport;
   VcnScheduler sched;
+  VcnWatchdog watchdog;
 };
 
 typedef struct {
@@ -92,6 +93,7 @@ VcnIOKitStatus vcniokit_open_with_transport(const VcnIOKitTransport* transport,
   if (!c) return VCNIOKIT_ERR_OOM;
   c->transport = *transport;
   vcn_sched_init(&c->sched, &caps);
+  vcn_watchdog_init(&c->watchdog, VCN_WATCHDOG_DEFAULT_QUARANTINE_THRESHOLD);
   *outClient = c;
   return VCNIOKIT_OK;
 }
@@ -294,4 +296,56 @@ VcnIOKitStatus vcniokit_send_pm_escape(VcnIOKitClient* client,
                                   client->transport.selectors.videoSendPm,
                                   inBuf, inSize, outBuf, outSize);
   return kr == 0 ? VCNIOKIT_OK : VCNIOKIT_ERR_IOKIT;
+}
+
+VcnWatchdog* vcniokit_watchdog(VcnIOKitClient* client) {
+  return client ? &client->watchdog : NULL;
+}
+
+VcnIOKitStatus vcniokit_probe_jpeg_channel(VcnIOKitClient* client,
+                                           VcnJpegProbeResult* out) {
+  if (!client || !out) return VCNIOKIT_ERR_INVALID_ARG;
+  memset(out, 0, sizeof(*out));
+  const VcnDeviceCaps* caps = vcniokit_device_caps(client);
+  out->hardwareHasJpegBlock =
+      (caps && caps->ipGen >= VCN_IP_VCN2 &&
+       (caps->vcn0CodecMask & VCN_CODEC_JPEG_DEC) != 0);
+  if (!out->hardwareHasJpegBlock) {
+    out->requiresKextFallback = true;
+    snprintf(out->reason, sizeof(out->reason),
+             "ASIC lacks VCN 2.0+ hardware JPEG block");
+    return VCNIOKIT_OK;
+  }
+
+  // Read-only IsGPUAccessible check via selector 258.
+  struct {
+    uint32_t size, code;
+    uint64_t reserved;
+  } accessIn = {16u, 0x00C0002Au, 0u};
+  struct {
+    uint32_t size, accessible, reserved;
+  } accessOut = {0, 0, 0};
+  size_t outSz = sizeof(accessOut);
+  if (vcniokit_send_pm_escape(client, &accessIn, sizeof(accessIn), &accessOut,
+                              &outSz) == VCNIOKIT_OK &&
+      outSz >= sizeof(accessOut) && accessOut.accessible != 0) {
+    out->gpuAccessible = true;
+  }
+
+  // Direct userspace JPEG submission requires validated CreateVcnContext &
+  // RemoveVcnContext selectors; otherwise vcnjpegkext remains the safe path.
+  if (out->gpuAccessible && client->transport.selectors.sharedCreateVcnCtx &&
+      client->transport.selectors.sharedRemoveVcnCtx) {
+    out->directUserspaceChannelReady = true;
+    out->requiresKextFallback = false;
+    snprintf(out->reason, sizeof(out->reason),
+             "%s JPEG block reachable via direct userspace context",
+             caps->family);
+  } else {
+    out->directUserspaceChannelReady = false;
+    out->requiresKextFallback = true;
+    snprintf(out->reason, sizeof(out->reason),
+             "Apple AMDRadeonX6000 gates direct JPEG ring; use vcnjpegkext");
+  }
+  return VCNIOKIT_OK;
 }

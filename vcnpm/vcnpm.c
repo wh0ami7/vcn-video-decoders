@@ -55,6 +55,15 @@ bool vcnpm_chip_levels_for_device(uint32_t pciDeviceId, VcnPmChipLevels* out) {
     out->validatedDefault = true;
     return true;
   }
+  if ((pciDeviceId & 0xFFF0u) == 0x73D0u) {
+    out->family = "Navi 22";
+    out->vclkMinMHz = 500;
+    out->vclkTopMHz = 1350;
+    out->dclkMinMHz = 400;
+    out->dclkTopMHz = 1150;
+    out->validatedDefault = false;
+    return true;
+  }
   if ((pciDeviceId & 0xFFF0u) == 0x7310u) {
     out->family = "Navi 10";
     out->vclkMinMHz = 363;
@@ -82,6 +91,52 @@ uint32_t vcnpm_default_floor_for_device(uint32_t pciDeviceId) {
   return vcnpm_floor_fits_chip(VCNPM_DEFAULT_FLOOR, &levels)
              ? VCNPM_DEFAULT_FLOOR
              : 0;
+}
+
+uint32_t vcnpm_compute_safe_floor(const VcnPmChipLevels* levels) {
+  if (!levels) return 0;
+  if (levels->vclkTopMHz <= levels->vclkMinMHz ||
+      levels->dclkTopMHz <= levels->dclkMinMHz) {
+    return 0;
+  }
+  if (vcnpm_floor_fits_chip(VCNPM_DEFAULT_FLOOR, levels)) {
+    return VCNPM_DEFAULT_FLOOR;
+  }
+  // Find highest floor = k*65536 + dclk where dclk in (dclkMin..dclkTop] and
+  // vclk = floor/100 in (vclkMin..vclkTop].
+  uint32_t maxFloor = (uint32_t)levels->vclkTopMHz * 100u + 99u;
+  uint32_t maxK = maxFloor / 65536u;
+  for (int32_t k = (int32_t)maxK; k >= 0; k--) {
+    uint32_t base = (uint32_t)k * 65536u;
+    uint32_t dLo = (uint32_t)levels->dclkMinMHz + 1u;
+    uint32_t dHi = (uint32_t)levels->dclkTopMHz;
+    if (dHi > 65535u) dHi = 65535u;
+    if (base + dLo > maxFloor) continue;
+    uint32_t dBest = dHi;
+    if (base + dBest > maxFloor) dBest = maxFloor - base;
+    if (dBest < dLo) continue;
+    uint32_t cand = base + dBest;
+    if (vcnpm_floor_fits_chip(cand, levels)) return cand;
+  }
+  return 0;
+}
+
+void vcnpm_build_temp_req(uint32_t controllerIdx, VcnPmTempIn* out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->hdr.size = (uint32_t)sizeof(VcnPmHeader);
+  out->hdr.code = VCNPM_ESC_GET_TEMPERATURE;
+  out->payloadSize = (uint32_t)(sizeof(VcnPmTempIn) - sizeof(VcnPmHeader));
+  out->controller = controllerIdx;
+}
+
+void vcnpm_build_dpm_table_req(uint32_t domainMask, VcnPmDpmTableIn* out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->hdr.size = (uint32_t)sizeof(VcnPmHeader);
+  out->hdr.code = VCNPM_ESC_GET_DPM_TABLE;
+  out->payloadSize = (uint32_t)(sizeof(VcnPmDpmTableIn) - sizeof(VcnPmHeader));
+  out->domainMask = domainMask;
 }
 
 void vcnpm_build_access_req(VcnPmHeader* out) {
@@ -454,6 +509,117 @@ VcnPmStatus vcnpm_release_floor(VcnPmSession* session) {
   session->activeContextId = 0;
   session->activeContextHandle = 0;
   return kr == 0 ? VCNPM_OK : VCNPM_ERR_IOKIT;
+}
+
+VcnPmStatus vcnpm_query_temperature(VcnPmSession* session,
+                                    uint32_t controllerIdx,
+                                    int32_t* outMilliC) {
+  if (!session || !outMilliC) return VCNPM_ERR_INVALID_ARG;
+  *outMilliC = 0;
+  VcnPmTempIn req;
+  vcnpm_build_temp_req(controllerIdx, &req);
+  VcnPmTempOut out;
+  memset(&out, 0, sizeof(out));
+  size_t outSize = sizeof(out);
+  int kr = session->transport.call(session->transport.ctx,
+                                   VCNPM_SEL_SEND_PM_COMMAND, &req, sizeof(req),
+                                   &out, &outSize);
+  if (kr != 0) return VCNPM_ERR_IOKIT;
+  if (outSize < sizeof(out) || !out.valid) return VCNPM_ERR_REJECTED;
+  // Sanity-check temperature range (-40 C .. 150 C).
+  if (out.tempMilliC < -40000 || out.tempMilliC > 150000) {
+    return VCNPM_ERR_REJECTED;
+  }
+  *outMilliC = out.tempMilliC;
+  return VCNPM_OK;
+}
+
+VcnPmStatus vcnpm_query_dpm_levels(VcnPmSession* session,
+                                   VcnPmChipLevels* outLevels,
+                                   bool* outFromHardware) {
+  if (!session || !outLevels) return VCNPM_ERR_INVALID_ARG;
+  if (outFromHardware) *outFromHardware = false;
+  memset(outLevels, 0, sizeof(*outLevels));
+
+  VcnPmDpmTableIn req;
+  vcnpm_build_dpm_table_req(0u, &req);
+  VcnPmDpmTableOut out;
+  memset(&out, 0, sizeof(out));
+  size_t outSize = sizeof(out);
+  int kr = session->transport.call(session->transport.ctx,
+                                   VCNPM_SEL_SEND_PM_COMMAND, &req, sizeof(req),
+                                   &out, &outSize);
+  if (kr == 0 && outSize >= sizeof(out) && out.valid &&
+      out.vclkMax10kHz > out.vclkMin10kHz &&
+      out.dclkMax10kHz > out.dclkMin10kHz) {
+    uint32_t vMin = out.vclkMin10kHz / 100u;
+    uint32_t vMax = out.vclkMax10kHz / 100u;
+    uint32_t dMin = out.dclkMin10kHz / 100u;
+    uint32_t dMax = out.dclkMax10kHz / 100u;
+    if (vMin > 0 && vMax <= 4000u && dMin > 0 && dMax <= 4000u) {
+      outLevels->family = "Live DPM Table";
+      outLevels->vclkMinMHz = (uint16_t)vMin;
+      outLevels->vclkTopMHz = (uint16_t)vMax;
+      outLevels->dclkMinMHz = (uint16_t)dMin;
+      outLevels->dclkTopMHz = (uint16_t)dMax;
+      outLevels->validatedDefault = false;
+      VcnPmChipLevels known;
+      if (vcnpm_chip_levels_for_device(session->transport.pciDeviceId, &known)) {
+        outLevels->family = known.family;
+        outLevels->validatedDefault = known.validatedDefault;
+      }
+      if (outFromHardware) *outFromHardware = true;
+      return VCNPM_OK;
+    }
+  }
+
+  // Fallback to static per-ASIC clock table.
+  if (vcnpm_chip_levels_for_device(session->transport.pciDeviceId, outLevels)) {
+    return VCNPM_OK;
+  }
+  return VCNPM_ERR_REJECTED;
+}
+
+void vcnpm_thermal_guard_init(VcnPmThermalGuard* g, int32_t tripMilliC,
+                              int32_t resumeMilliC,
+                              const VcnPmFloorRequest* req) {
+  if (!g) return;
+  memset(g, 0, sizeof(*g));
+  if (tripMilliC <= 0) tripMilliC = 95000;
+  if (resumeMilliC <= 0 || resumeMilliC >= tripMilliC) {
+    resumeMilliC = tripMilliC - 10000;
+  }
+  g->tripMilliC = tripMilliC;
+  g->resumeMilliC = resumeMilliC;
+  if (req) g->savedReq = *req;
+}
+
+VcnPmStatus vcnpm_thermal_guard_step(VcnPmThermalGuard* g,
+                                     VcnPmSession* session,
+                                     int32_t* outTempMilliC) {
+  if (!g || !session) return VCNPM_ERR_INVALID_ARG;
+  int32_t temp = 0;
+  VcnPmStatus st = vcnpm_query_temperature(session, 0u, &temp);
+  if (st != VCNPM_OK) return st;
+  g->lastTempMilliC = temp;
+  if (outTempMilliC) *outTempMilliC = temp;
+
+  if (!g->throttled && temp >= g->tripMilliC) {
+    g->throttled = true;
+    g->tripCount++;
+    if (vcnpm_is_floor_active(session)) {
+      return vcnpm_release_floor(session);
+    }
+    return VCNPM_OK;
+  }
+  if (g->throttled && temp <= g->resumeMilliC) {
+    if (g->savedReq.vclkFloor != 0) {
+      VcnPmStatus ast = vcnpm_acquire_floor(session, &g->savedReq, NULL);
+      if (ast != VCNPM_OK) return ast;
+    }
+    g->throttled = false;
+  }
+  return VCNPM_OK;
 }
 
 const char* vcnpm_status_string(VcnPmStatus status) {

@@ -1391,7 +1391,11 @@ static int tile_group(AV1Parser* p, const uint8_t* data, size_t sz,
 // payload is whatever the file holds: every read is checked against its size,
 // and a metadata OBU too short for its type changes nothing (it is not an
 // error: a damaged metadata OBU must not stop the pictures).
-enum { METADATA_TYPE_HDR_CLL = 1, METADATA_TYPE_HDR_MDCV = 2 };
+enum {
+  METADATA_TYPE_HDR_CLL = 1,
+  METADATA_TYPE_HDR_MDCV = 2,
+  METADATA_TYPE_ITUT_T35 = 4,
+};
 static uint32_t be(const uint8_t* d, int n) {
   uint32_t v = 0;
   for (int i = 0; i < n; i++) v = v << 8 | d[i];
@@ -1420,6 +1424,18 @@ static void metadata_obu(AV1Parser* p, const uint8_t* d, size_t n) {
     m->luminance_max = be(d + 16, 4);
     m->luminance_min = be(d + 20, 4);
     m->has_mdcv = true;
+  } else if (type == METADATA_TYPE_ITUT_T35) {
+    // AV1 spec 5.8.2 / 6.7.2: country_code (1B; if 0xFF then +1B ext),
+    // followed by provider code (2B), oriented code (2B), app_id (1B), ...
+    // SMPTE ST 2094-40 (HDR10+): country=0xB5, provider=0x003C,
+    // oriented=0x0001, app_id=0x04.
+    if (n >= 7 && n <= AV1_MAX_HDR10PLUS_BYTES && d[0] == 0xB5 &&
+        d[1] == 0x00 && d[2] == 0x3C && d[3] == 0x00 && d[4] == 0x01 &&
+        d[5] == 0x04) {
+      memcpy(m->hdr10plus, d, n);
+      m->hdr10plus_len = n;
+      m->has_hdr10plus = true;
+    }
   }
 }
 
@@ -1458,6 +1474,18 @@ bool av1_hdr_cll(const AV1HdrMetadata* m, uint8_t out[4]) {
   if (!m || !m->has_cll) return false;
   put_be(out, m->max_cll, 2);
   put_be(out + 2, m->max_fall, 2);
+  return true;
+}
+
+bool av1_hdr_hdr10plus(const AV1HdrMetadata* m, uint8_t* out, size_t cap,
+                       size_t* outLen) {
+  if (!m || !m->has_hdr10plus || m->hdr10plus_len == 0 ||
+      m->hdr10plus_len > AV1_MAX_HDR10PLUS_BYTES || !out ||
+      m->hdr10plus_len > cap) {
+    return false;
+  }
+  memcpy(out, m->hdr10plus, m->hdr10plus_len);
+  if (outLen) *outLen = m->hdr10plus_len;
   return true;
 }
 

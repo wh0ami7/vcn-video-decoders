@@ -53,6 +53,9 @@ static int vt_ext_code(CMFormatDescriptionRef fmt, CFStringRef key,
   int c = code((CFStringRef)v);
   return c > 0 ? c : -1;  // CoreVideo gives 2 for a name it does not know
 }
+#define kVCNColorKey_AmbientViewingEnvironment CFSTR("AmbientViewingEnvironment")
+#define kVCNColorKey_HDR10PlusMetadata CFSTR("HDR10PlusMetadata")
+
 static bool vt_ext_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
                          uint8_t* out, CFIndex n) {
   CFTypeRef v = CMFormatDescriptionGetExtension(fmt, key);
@@ -63,8 +66,19 @@ static bool vt_ext_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
   return true;
 }
 
+static bool vt_ext_var_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
+                             uint8_t* out, size_t cap, size_t* outLen) {
+  CFTypeRef v = CMFormatDescriptionGetExtension(fmt, key);
+  if (!v || CFGetTypeID(v) != CFDataGetTypeID()) return false;
+  CFIndex len = CFDataGetLength((CFDataRef)v);
+  if (len <= 0 || (size_t)len > cap) return false;
+  CFDataGetBytes((CFDataRef)v, CFRangeMake(0, len), out);
+  if (outLen) *outLen = (size_t)len;
+  return true;
+}
+
 // What the container says: the colour extensions of the format description
-// (an MP4 colr/mdcv/clli box, or what the host made of a WebM Colour
+// (an MP4 colr/mdcv/clli/amve box, or what the host made of a WebM Colour
 // element).
 static void vt_color_from_format(CMFormatDescriptionRef fmt, VcnColor* c) {
   vcn_color_clear(c);
@@ -81,6 +95,11 @@ static void vt_color_from_format(CMFormatDescriptionRef fmt, VcnColor* c) {
   c->has_cll =
       vt_ext_bytes(fmt, kCMFormatDescriptionExtension_ContentLightLevelInfo,
                    c->cll, sizeof(c->cll));
+  c->has_ambient = vt_ext_bytes(fmt, kVCNColorKey_AmbientViewingEnvironment,
+                                c->ambient, sizeof(c->ambient));
+  c->has_hdr10plus = vt_ext_var_bytes(fmt, kVCNColorKey_HDR10PlusMetadata,
+                                      c->hdr10plus, sizeof(c->hdr10plus),
+                                      &c->hdr10plus_len);
 }
 
 // Per value, a's when CoreVideo has a name for it, else b's.
@@ -95,6 +114,18 @@ static void vt_color_merge(VcnColor* out, const VcnColor* a,
   if ((r.has_mdcv = m->has_mdcv)) memcpy(r.mdcv, m->mdcv, sizeof(r.mdcv));
   const VcnColor* l = a->has_cll ? a : b;
   if ((r.has_cll = l->has_cll)) memcpy(r.cll, l->cll, sizeof(r.cll));
+  const VcnColor* am = a->has_ambient ? a : b;
+  if ((r.has_ambient = am->has_ambient))
+    memcpy(r.ambient, am->ambient, sizeof(r.ambient));
+  const VcnColor* hp = a->has_hdr10plus ? a : b;
+  if ((r.has_hdr10plus = hp->has_hdr10plus) &&
+      hp->hdr10plus_len <= sizeof(r.hdr10plus)) {
+    memcpy(r.hdr10plus, hp->hdr10plus, hp->hdr10plus_len);
+    r.hdr10plus_len = hp->hdr10plus_len;
+  } else {
+    r.has_hdr10plus = false;
+    r.hdr10plus_len = 0;
+  }
   *out = r;
 }
 
@@ -127,6 +158,12 @@ static void vt_color_attach(CVBufferRef b, const VcnColor* c) {
                c->mdcv, sizeof(c->mdcv));
   vt_set_bytes(b, kCVImageBufferContentLightLevelInfoKey, c->has_cll, c->cll,
                sizeof(c->cll));
+  vt_set_bytes(b, kVCNColorKey_AmbientViewingEnvironment, c->has_ambient,
+               c->ambient, sizeof(c->ambient));
+  vt_set_bytes(b, kVCNColorKey_HDR10PlusMetadata,
+               c->has_hdr10plus && c->hdr10plus_len > 0 &&
+                   c->hdr10plus_len <= sizeof(c->hdr10plus),
+               c->hdr10plus, (CFIndex)c->hdr10plus_len);
 }
 
 #endif  // VCNCOMMON_VTCOLOR_H_

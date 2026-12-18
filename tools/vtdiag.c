@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 enum { kFrames = 10 };
 
@@ -431,13 +432,97 @@ static void not_offered(CMVideoCodecType codec, const char* name) {
   }
 }
 
+static void check_xpc_codec_isolation(void) {
+  // 1. Inspect VideoToolbox's registered encoder list (VTCopyVideoEncoderList).
+  CFArrayRef encList = NULL;
+  OSStatus st = VTCopyVideoEncoderList(NULL, &encList);
+  int hwH264 = 0, hwHEVC = 0;
+  if (st == noErr && encList) {
+    CFIndex n = CFArrayGetCount(encList);
+    for (CFIndex i = 0; i < n; i++) {
+      CFDictionaryRef d = (CFDictionaryRef)CFArrayGetValueAtIndex(encList, i);
+      if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID()) continue;
+      CFNumberRef ct =
+          (CFNumberRef)CFDictionaryGetValue(d, kVTVideoEncoderList_CodecType);
+      CFBooleanRef hw = (CFBooleanRef)CFDictionaryGetValue(
+          d, kVTVideoEncoderList_IsHardwareAccelerated);
+      int32_t code = 0;
+      if (ct && CFNumberGetValue(ct, kCFNumberSInt32Type, &code) &&
+          hw == kCFBooleanTrue) {
+        if (code == (int32_t)kCMVideoCodecType_H264) hwH264++;
+        if (code == (int32_t)kCMVideoCodecType_HEVC) hwHEVC++;
+      }
+    }
+    CFRelease(encList);
+  }
+  say(st == noErr && hwH264 > 0 && hwHEVC > 0,
+      "xpc     VTCopyVideoEncoderList hardware entries: H264=%d HEVC=%d",
+      hwH264, hwHEVC);
+
+  // 2. Verify installed plug-in bundle & /System/Volumes/macOS XPC symlink visibility.
+  static const char* const kPlugins[] = {
+      "AV1VCNDecoder.bundle",
+      "VP9VCNDecoder.bundle",
+  };
+  for (size_t i = 0; i < sizeof(kPlugins) / sizeof(kPlugins[0]); i++) {
+    char sysPath[256], linkPath[256];
+    snprintf(sysPath, sizeof(sysPath), "/System/Library/Video/Plug-Ins/%s",
+             kPlugins[i]);
+    snprintf(linkPath, sizeof(linkPath),
+             "/System/Volumes/macOS/System/Library/Video/Plug-Ins/%s",
+             kPlugins[i]);
+    struct stat sb;
+    int hasSys = (stat(sysPath, &sb) == 0);
+    int hasLink = (lstat(linkPath, &sb) == 0);
+    say(hasSys, "xpc     %-22s system-bundle=%s xpc-volume-link=%s", kPlugins[i],
+        hasSys ? "present" : "missing", hasLink ? "present" : "none");
+  }
+
+  // 3. Probe out-of-process / hardware-accelerated AV1 decoder session flags.
+  CMVideoFormatDescriptionRef f = NULL;
+  CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_AV1, 1920, 1080, NULL,
+                                 &f);
+  CFMutableDictionaryRef spec = dict();
+  CFDictionarySetValue(
+      spec, kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder,
+      kCFBooleanTrue);
+  CFDictionarySetValue(
+      spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+      kCFBooleanTrue);
+  VTDecompressionSessionRef s = NULL;
+  VTDecompressionOutputCallbackRecord cb = {NULL, NULL};
+  OSStatus dst = VTDecompressionSessionCreate(NULL, f, spec, NULL, &cb, &s);
+  CFRelease(spec);
+  CFRelease(f);
+  if (dst == noErr && s) {
+    CFTypeRef hw = NULL;
+    CFTypeRef propHdr = NULL;
+    VTSessionCopyProperty(
+        s, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+        NULL, &hw);
+    OSStatus hdrSt = VTSessionCopyProperty(
+        s, CFSTR("PropagatePerFrameHDRDisplayMetadata"), NULL, &propHdr);
+    say(hw == kCFBooleanTrue,
+        "xpc     AV1 hardware session ok (hw=%s, perFrameHDRProp=%s)",
+        hw == kCFBooleanTrue ? "yes" : "no",
+        hdrSt == noErr ? "supported" : "default");
+    if (hw) CFRelease(hw);
+    if (propHdr) CFRelease(propHdr);
+    VTDecompressionSessionInvalidate(s);
+    CFRelease(s);
+  } else {
+    say(0, "xpc     AV1 hardware session refused (%d)", (int)dst);
+  }
+}
+
 int main(int argc, char** argv) {
-  int p10 = 0;
+  int p10 = 0, xpc = 0;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "-q")) gQuiet = 1;
     else if (!strcmp(argv[i], "-psnr10")) p10 = 1;
+    else if (!strcmp(argv[i], "-xpc")) xpc = 1;
     else {
-      fprintf(stderr, "usage: vtdiag [-q] [-psnr10]\n");
+      fprintf(stderr, "usage: vtdiag [-q] [-psnr10] [-xpc]\n");
       return 1;
     }
   }
@@ -456,6 +541,7 @@ int main(int argc, char** argv) {
   not_offered(kCMVideoCodecType_AV1, "AV1");
   not_offered(kCMVideoCodecType_VP9, "VP9");
   if (p10) psnr10();
+  if (xpc) check_xpc_codec_isolation();
   if (!gQuiet) printf(gFailed ? "FAILED\n" : "all offered paths work\n");
   return gFailed ? 2 : 0;
 }

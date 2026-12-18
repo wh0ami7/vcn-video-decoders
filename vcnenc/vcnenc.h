@@ -19,6 +19,7 @@
 
 #include "../vcniokit/vcniokit.h"
 #include "vcnenc_msg.h"
+#include "vcnenc_multipass.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,6 +76,8 @@ typedef struct {
   int32_t hevcDeblockCrQpOffset;  // HEVC slice+PPS Cr deblock QP offset
   bool hevcLoopFilterAcrossSlices;
   bool realTime;
+  bool stillImageTileMode;   // HEIC intra-only still-image tile encoding
+  VcnEncMultiPassPhase multiPassPhase;
   uint32_t vclkFloor;        // optional PowerPlay floor (10 kHz units)
 } VcnEncConfig;
 
@@ -104,6 +107,8 @@ typedef struct {
   int32_t ptsTimescale;
   int64_t durValue;
   int32_t durTimescale;
+  uint32_t avgQp;            // feedback/estimated frame average QP
+  bool sceneCutDetected;     // heuristic scene-cut flag for pass-1 stats
   void* userContext;
   VcnEncStatus status;
 } VcnEncPacket;
@@ -140,6 +145,10 @@ VcnEncStatus vcnenc_set_framerate(VcnEnc* enc, uint32_t fpsNum,
                                   uint32_t fpsDen);
 VcnEncStatus vcnenc_set_preset(VcnEnc* enc, VcnEncPreset preset);
 VcnEncStatus vcnenc_set_gop_length(VcnEnc* enc, uint32_t gopLength);
+VcnEncStatus vcnenc_set_qp(VcnEnc* enc, uint32_t qpI, uint32_t qpP);
+VcnEncStatus vcnenc_set_multipass_phase(VcnEnc* enc, VcnEncMultiPassPhase phase);
+void vcnenc_packet_to_pass1_record(const VcnEncPacket* pkt,
+                                   VcnEncPass1Record* outRec);
 
 // Notify encoder of a system wake event -> forces IDR + full re-init on next
 // submitted frame.

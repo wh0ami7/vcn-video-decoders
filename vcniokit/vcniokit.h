@@ -10,6 +10,7 @@
 
 #include "vcn_ib.h"
 #include "vcn_sched.h"
+#include "vcn_watchdog.h"
 #include "vcniokit_abi.h"
 
 #ifdef __cplusplus
@@ -85,6 +86,22 @@ VcnIOKitStatus vcniokit_remove_context(VcnIOKitClient* client,
 VcnIOKitStatus vcniokit_send_pm_escape(VcnIOKitClient* client,
                                        const void* inBuf, size_t inSize,
                                        void* outBuf, size_t* outSize);
+
+// Per-client VCN hang watchdog access.
+VcnWatchdog* vcniokit_watchdog(VcnIOKitClient* client);
+
+// Cleanroom read-only probe for userspace VCN JPEG channel readiness vs
+// vcnjpegkext fallback requirement.
+typedef struct {
+  bool hardwareHasJpegBlock;
+  bool gpuAccessible;
+  bool directUserspaceChannelReady;
+  bool requiresKextFallback;
+  char reason[128];
+} VcnJpegProbeResult;
+
+VcnIOKitStatus vcniokit_probe_jpeg_channel(VcnIOKitClient* client,
+                                           VcnJpegProbeResult* out);
 
 #ifdef __cplusplus
 }

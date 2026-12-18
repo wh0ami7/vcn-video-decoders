@@ -28,7 +28,7 @@ static void usage(void) {
       "usage:\n"
       "  vcnpm probe\n"
       "  vcnpm dryrun [--floor N] [--client 28|33]\n"
-      "  vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--force-chip]\n"
+      "  vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--max-temp C] [--force-chip]\n"
       "\n"
       "Live 'hold' requires %s=%s\n",
       VCNPM_ALLOW_GPU_ENV, VCNPM_ALLOW_GPU_VAL);
@@ -44,22 +44,33 @@ static int cmd_probe(void) {
   }
   uint32_t devId = vcnpm_device_id(s);
   VcnPmChipLevels levels;
-  bool known = vcnpm_chip_levels_for_device(devId, &levels);
+  bool fromHw = false;
+  bool known = (vcnpm_query_dpm_levels(s, &levels, &fromHw) == VCNPM_OK);
   uint32_t defFloor = vcnpm_default_floor_for_device(devId);
+  uint32_t autoFloor = known ? vcnpm_compute_safe_floor(&levels) : 0u;
   bool accessible = false;
   VcnPmStatus ast = vcnpm_check_gpu_accessible(s, &accessible);
+  int32_t tempMilliC = 0;
+  VcnPmStatus tst = vcnpm_query_temperature(s, 0u, &tempMilliC);
 
   printf("accelerator: %s\n", vcnpm_accelerator_name(s));
   printf("pci-device:  0x%04x (%s)\n", devId, known ? levels.family : "unknown");
   if (known) {
-    printf("clock-range: VCLK %u..%u MHz, DCLK %u..%u MHz (validated-default=%s)\n",
+    printf("clock-range: VCLK %u..%u MHz, DCLK %u..%u MHz (source=%s, validated-default=%s)\n",
            levels.vclkMinMHz, levels.vclkTopMHz, levels.dclkMinMHz,
-           levels.dclkTopMHz, levels.validatedDefault ? "yes" : "no");
+           levels.dclkTopMHz, fromHw ? "live-dpm" : "table",
+           levels.validatedDefault ? "yes" : "no");
   }
-  printf("default-floor: %u (VCLK %u MHz, DCLK %u MHz)\n", defFloor,
-         vcnpm_floor_vclk_mhz(defFloor), vcnpm_floor_dclk_mhz(defFloor));
+  printf("default-floor: %u (VCLK %u MHz, DCLK %u MHz); auto-safe-floor: %u\n",
+         defFloor, vcnpm_floor_vclk_mhz(defFloor), vcnpm_floor_dclk_mhz(defFloor),
+         autoFloor);
   printf("gpu-accessible: %s (status=%s)\n", accessible ? "yes" : "no",
          vcnpm_status_string(ast));
+  if (tst == VCNPM_OK) {
+    printf("gpu-temp: %.1f C\n", tempMilliC / 1000.0);
+  } else {
+    printf("gpu-temp: unavailable (status=%s)\n", vcnpm_status_string(tst));
+  }
   vcnpm_close(s);
   return 0;
 }
@@ -99,7 +110,7 @@ static int cmd_dryrun(uint32_t floor, uint32_t client) {
 }
 
 static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
-                    bool forceChip) {
+                    int maxTempC, bool forceChip) {
   if (!vcnpm_is_gpu_armed()) {
     fprintf(stderr, "refused: %s\n", vcnpm_status_string(VCNPM_ERR_NOT_ARMED));
     return 2;
@@ -148,10 +159,25 @@ static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
          client);
   fflush(stdout);
 
+  VcnPmThermalGuard guard;
+  vcnpm_thermal_guard_init(&guard, maxTempC > 0 ? maxTempC * 1000 : 0,
+                           maxTempC > 10 ? (maxTempC - 10) * 1000 : 0, &req);
   int elapsed = 0;
   while (!g_stop && (seconds <= 0 || elapsed < seconds)) {
     sleep(1);
     elapsed++;
+    if (maxTempC > 0) {
+      int32_t tMilliC = 0;
+      bool wasThrottled = guard.throttled;
+      if (vcnpm_thermal_guard_step(&guard, s, &tMilliC) == VCNPM_OK &&
+          guard.throttled != wasThrottled) {
+        printf("thermal-guard: %s at %.1f C\n",
+               guard.throttled ? "RELEASED floor (over temp)"
+                               : "RE-ACQUIRED floor (cooled)",
+               tMilliC / 1000.0);
+        fflush(stdout);
+      }
+    }
   }
 
   st = vcnpm_release_floor(s);
@@ -169,6 +195,7 @@ int main(int argc, char** argv) {
   uint32_t floor = 0;
   uint32_t client = VCNPM_CLIENT_VCN0;
   int seconds = 0;
+  int maxTempC = 95;
   bool forceChip = false;
 
   for (int i = 2; i < argc; i++) {
@@ -178,6 +205,8 @@ int main(int argc, char** argv) {
       client = (uint32_t)strtoul(argv[++i], NULL, 0);
     } else if (strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
       seconds = (int)strtol(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--max-temp") == 0 && i + 1 < argc) {
+      maxTempC = (int)strtol(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--force-chip") == 0) {
       forceChip = true;
     } else {
@@ -189,7 +218,7 @@ int main(int argc, char** argv) {
   if (strcmp(cmd, "probe") == 0) return cmd_probe();
   if (strcmp(cmd, "dryrun") == 0) return cmd_dryrun(floor, client);
   if (strcmp(cmd, "hold") == 0)
-    return cmd_hold(floor, client, seconds, forceChip);
+    return cmd_hold(floor, client, seconds, maxTempC, forceChip);
   usage();
   return 2;
 }

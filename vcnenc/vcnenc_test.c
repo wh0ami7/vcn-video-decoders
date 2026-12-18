@@ -404,10 +404,131 @@ static void test_vt_plugin_lifecycle(void) {
   CVPixelBufferRelease(pb);
 }
 
+static void test_heic_tile_encode_and_multipass_vbr(void) {
+  // 1. Cleanroom two-pass stats & rate-distortion allocator checks.
+  VcnEncMultiPassPlan plan;
+  vcnenc_mp_plan_init(&plan);
+  VcnEncPass1Record r0, r1, r2;
+  vcnenc_mp_record_init(&r0, 0, true, false, 12000, 24, 0, 30, 1, 30);
+  vcnenc_mp_record_init(&r1, 1, false, false, 4000, 26, 1, 30, 1, 30);
+  vcnenc_mp_record_init(&r2, 2, false, true, 36000, 30, 2, 30, 1, 30);
+  assert(vcnenc_mp_record_valid(&r0));
+  assert(vcnenc_mp_record_valid(&r1));
+  assert(vcnenc_mp_record_valid(&r2));
+  // Corruption detection via checksum.
+  VcnEncPass1Record corrupt = r2;
+  corrupt.encodedBytes ^= 1u;
+  assert(!vcnenc_mp_record_valid(&corrupt));
+
+  assert(vcnenc_mp_plan_add(&plan, &r0));
+  assert(vcnenc_mp_plan_add(&plan, &r1));
+  assert(vcnenc_mp_plan_add(&plan, &r2));
+  VcnEncPass2Decision d1, d2;
+  assert(vcnenc_mp_plan_decide(&plan, 1, 8000000u, 12000000u, &d1));
+  assert(vcnenc_mp_plan_decide(&plan, 2, 8000000u, 12000000u, &d2));
+  assert(d2.targetBitrateBps > d1.targetBitrateBps);
+  assert(d2.targetBitrateBps <= 12000000u);
+  assert(d2.forceKeyFrame && !d1.forceKeyFrame);
+  vcnenc_mp_plan_free(&plan);
+
+  // 2. HEIC hardware tiled encode through VTVideoEncoderClass v3 slots.
+  MockBackend m;
+  memset(&m, 0, sizeof(m));
+  VcnEncBackend b = make_backend(&m, 0x73BFu, false);
+  VTVideoEncoderRef enc = NULL;
+  assert(vtenc_create_common(VCNENC_CODEC_HEVC, kCMVideoCodecType_HEVC,
+                             "Test HEIC Tile VCN", kCMVideoCodecType_HEVC, NULL,
+                             &b, &enc) == noErr);
+  FakeCMObj* fobj = (FakeCMObj*)enc;
+  const VTVideoEncoderVTable* vt = (const VTVideoEncoderVTable*)fobj->vtable;
+  assert(vt->encoderClass->version == 3u);
+  assert(vt->encoderClass->prepareToEncodeTiles != NULL);
+  assert(vt->encoderClass->encodeTile != NULL);
+  assert(vt->encoderClass->completeTiles != NULL);
+
+  CFDictionaryRef sup = NULL;
+  assert(vt->encoderClass->copySupportedPropertyDictionary(enc, &sup) == noErr);
+  assert(CFDictionaryContainsKey(sup, kVCNProp_TileEncoderSupported));
+  assert(CFDictionaryContainsKey(sup, kVCNProp_MultiPassStorage));
+  CFRelease(sup);
+
+  g_emittedFrames = 0;
+  assert(vt->encoderClass->beginSession(enc, (VTEncoderSessionRef)0x5678, NULL,
+                                        NULL) == noErr);
+  assert(vt->encoderClass->prepareToEncodeTiles(enc, true) == noErr);
+
+  CVPixelBufferRef tilePb = NULL;
+  assert(CVPixelBufferCreate(NULL, 512, 512,
+                             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                             NULL, &tilePb) == kCVReturnSuccess);
+  for (int i = 0; i < 4; i++) {
+    VTEncodeInfoFlags info = 0;
+    assert(vt->encoderClass->encodeTile(
+               enc, (VTEncoderFrameRef)(uintptr_t)(100 + i), tilePb, NULL,
+               &info) == noErr);
+  }
+  assert(vt->encoderClass->completeTiles(enc) == noErr);
+  assert(g_emittedFrames == 4);
+  assert(vt->baseClass->invalidate((CMBaseObjectRef)enc) == noErr);
+  vt->baseClass->finalize((CMBaseObjectRef)enc);
+  free(fobj);
+
+  // 3. End-to-end 2-pass VTMultiPassStorage round-trip via plugin properties.
+  VTMultiPassStorageRef storage = NULL;
+  assert(VTMultiPassStorageCreate(NULL, NULL, kCMTimeRangeInvalid, NULL,
+                                  &storage) == noErr);
+  assert(storage != NULL);
+  memset(&m, 0, sizeof(m));
+  b = make_backend(&m, 0x73BFu, false);
+  enc = NULL;
+  assert(vtenc_create_common(VCNENC_CODEC_HEVC, kCMVideoCodecType_HEVC,
+                             "Test 2-Pass VCN", kCMVideoCodecType_HEVC, NULL,
+                             &b, &enc) == noErr);
+  fobj = (FakeCMObj*)enc;
+  vt = (const VTVideoEncoderVTable*)fobj->vtable;
+  assert(vt->baseClass->setProperty((CMBaseObjectRef)enc,
+                                    kVCNProp_MultiPassStorage, storage) == noErr);
+  assert(vt->encoderClass->beginSession(enc, (VTEncoderSessionRef)0x9999, NULL,
+                                        NULL) == noErr);
+  assert(vt->encoderClass->prepareToEncodeFrames(enc) == noErr);
+  g_emittedFrames = 0;
+  for (int i = 0; i < 3; i++) {
+    VTEncodeInfoFlags info = 0;
+    assert(vt->encoderClass->encodeFrame(
+               enc, (VTEncoderFrameRef)(uintptr_t)(200 + i), tilePb, NULL,
+               &info, CMTimeMake(i, 30), CMTimeMake(1, 30)) == noErr);
+  }
+  assert(vt->encoderClass->completeFrames(enc, kCMTimeInvalid) == noErr);
+  assert(g_emittedFrames == 3);
+
+  // Switch to Pass 2 and encode again using recorded pass-1 plan.
+  int32_t pass2 = (int32_t)VCNENC_MP_PASS2;
+  CFNumberRef cfP2 = CFNumberCreate(NULL, kCFNumberSInt32Type, &pass2);
+  assert(vt->baseClass->setProperty((CMBaseObjectRef)enc,
+                                    kVCNProp_MultiPassPhase, cfP2) == noErr);
+  CFRelease(cfP2);
+  for (int i = 0; i < 3; i++) {
+    VTEncodeInfoFlags info = 0;
+    assert(vt->encoderClass->encodeFrame(
+               enc, (VTEncoderFrameRef)(uintptr_t)(300 + i), tilePb, NULL,
+               &info, CMTimeMake(i, 30), CMTimeMake(1, 30)) == noErr);
+  }
+  assert(vt->encoderClass->completeFrames(enc, kCMTimeInvalid) == noErr);
+  assert(g_emittedFrames == 6);
+
+  assert(vt->baseClass->invalidate((CMBaseObjectRef)enc) == noErr);
+  vt->baseClass->finalize((CMBaseObjectRef)enc);
+  free(fobj);
+  VTMultiPassStorageClose(storage);
+  CFRelease(storage);
+  CVPixelBufferRelease(tilePb);
+}
+
 int main(void) {
   test_h264_llrc_and_dynamic_rc();
   test_hevc10_gt4k_and_wake_recovery();
   test_vt_plugin_lifecycle();
+  test_heic_tile_encode_and_multipass_vbr();
   printf("PASS vcnenc_test\n");
   return 0;
 }

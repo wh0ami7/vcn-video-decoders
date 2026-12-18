@@ -136,6 +136,24 @@ static void test_av1(void) {
              m[20] == 0x9c && m[23] == 0xff);   // min fits: 0x9c3fffff
   av1_parser_free(&p);
 
+  // Valid SMPTE ST 2094-40 (HDR10+) ITU-T T.35 OBU parses and round-trips.
+  av1_parser_init(&p);
+  static const uint8_t kHdr10PlusObu[] = {
+      4,                      // METADATA_TYPE_ITUT_T35
+      0xB5, 0x00, 0x3C,       // USA / Samsung HDR10+ LLC
+      0x00, 0x01, 0x04, 0x01, // oriented=1, app_id=4, app_ver=1
+      0x40, 0x00, 0x01, 0x02  // dynamic tone-mapping payload bytes
+  };
+  n = obu_append(tu, 0, 5, kHdr10PlusObu, sizeof(kHdr10PlusObu));
+  uint8_t hpOut[64] = {0};
+  size_t hpLen = 0;
+  expect("AV1: ITU-T T.35 HDR10+ (ST 2094-40) metadata parses",
+         !av1_parse_temporal_unit(&p, tu, n, no_frames, NULL) &&
+             av1_hdr_hdr10plus(&p.hdr, hpOut, sizeof(hpOut), &hpLen) &&
+             hpLen == sizeof(kHdr10PlusObu) - 1 &&
+             !memcmp(hpOut, kHdr10PlusObu + 1, hpLen));
+  av1_parser_free(&p);
+
   // A 12-bit profile 2 header reads as 12 bits (vcnav1.c refuses it).
   av1_parser_init(&p);
   n = obu_sequence_header(tu, 0, 2, 12, 9, 16, 9, 0);
@@ -265,7 +283,20 @@ static void test_attach(void) {
   c.matrix = 9;
   c.has_cll = true;
   memcpy(c.cll, "\x03\xe8\x01\x90", 4);
+  c.has_ambient = true;
+  memcpy(c.ambient, "\x00\x04\xc4\xb4\x3d\x13\x40\x42", 8);
+  c.has_hdr10plus = true;
+  static const uint8_t kHpBytes[] = {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x40};
+  memcpy(c.hdr10plus, kHpBytes, sizeof(kHpBytes));
+  c.hdr10plus_len = sizeof(kHpBytes);
   vt_color_attach(pb, &c);
+  CFTypeRef amv = CVBufferCopyAttachment(pb, kVCNColorKey_AmbientViewingEnvironment, NULL);
+  CFTypeRef h10p = CVBufferCopyAttachment(pb, kVCNColorKey_HDR10PlusMetadata, NULL);
+  expect("attach: ambient viewing environment and HDR10+ dynamic metadata",
+         amv && CFDataGetLength((CFDataRef)amv) == 8 &&
+             h10p && CFDataGetLength((CFDataRef)h10p) == (CFIndex)sizeof(kHpBytes));
+  if (amv) CFRelease(amv);
+  if (h10p) CFRelease(h10p);
   CFTypeRef p = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey,
                                        NULL),
             t = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey,
@@ -303,7 +334,10 @@ static void test_attach(void) {
               !CFDictionaryGetValue(
                   prop, kCVImageBufferMasteringDisplayColorVolumeKey) &&
               !CFDictionaryGetValue(prop,
-                                    kCVImageBufferContentLightLevelInfoKey)));
+                                    kCVImageBufferContentLightLevelInfoKey) &&
+              !CFDictionaryGetValue(prop,
+                                    kVCNColorKey_AmbientViewingEnvironment) &&
+              !CFDictionaryGetValue(prop, kVCNColorKey_HDR10PlusMetadata)));
   if (prop) CFRelease(prop);
   CVPixelBufferRelease(pb);
   CFRelease(fmt);

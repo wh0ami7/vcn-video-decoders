@@ -31,9 +31,11 @@ enum {
 // CWDDE PowerPlay escape codes (0x00C00000 | escape_index).
 enum {
   VCNPM_ESC_BASE = 0x00C00000u,
+  VCNPM_ESC_GET_TEMPERATURE = VCNPM_ESC_BASE | 0x05u,
   VCNPM_ESC_IS_GPU_ACCESSIBLE = VCNPM_ESC_BASE | 0x2Au,
   VCNPM_ESC_ACTIVATE_CLIENT = VCNPM_ESC_BASE | 0x34u,
   VCNPM_ESC_PM_REQUEST = VCNPM_ESC_BASE | 0x53u,
+  VCNPM_ESC_GET_DPM_TABLE = VCNPM_ESC_BASE | 0x57u,
 };
 
 // PowerPlay client identifiers.
@@ -121,7 +123,43 @@ _Static_assert(sizeof(VcnPmHeader) == 16, "VcnPmHeader must be 16 bytes");
 _Static_assert(sizeof(VcnPmAccessOut) == 12, "VcnPmAccessOut must be 12 bytes");
 _Static_assert(sizeof(VcnPmRequestIn) == 128, "VcnPmRequestIn must be 128 bytes");
 _Static_assert(sizeof(VcnPmRequestOut) == 72, "VcnPmRequestOut must be 72 bytes");
+typedef struct {
+  VcnPmHeader hdr;       // +0x00 (16B)
+  uint32_t payloadSize;  // +0x10: 8
+  uint32_t controller;   // +0x14: thermal controller index (0 = primary)
+} VcnPmTempIn;
+
+typedef struct {
+  uint32_t size;         // 16
+  uint32_t valid;        // non-zero when populated
+  int32_t tempMilliC;    // temperature in millidegrees Celsius
+  uint32_t reserved;
+} VcnPmTempOut;
+
+typedef struct {
+  VcnPmHeader hdr;       // +0x00 (16B)
+  uint32_t payloadSize;  // +0x10: 8
+  uint32_t domainMask;   // +0x14: 0 = all domains
+} VcnPmDpmTableIn;
+
+typedef struct {
+  uint32_t size;           // 40
+  uint32_t valid;          // non-zero when populated
+  uint32_t vclkMin10kHz;   // min VCLK in 10 kHz units
+  uint32_t vclkMax10kHz;   // max VCLK in 10 kHz units
+  uint32_t dclkMin10kHz;   // min DCLK in 10 kHz units
+  uint32_t dclkMax10kHz;   // max DCLK in 10 kHz units
+  uint32_t mclkMin10kHz;   // min MCLK in 10 kHz units
+  uint32_t mclkMax10kHz;   // max MCLK in 10 kHz units
+  uint32_t sclkMin10kHz;   // min SCLK in 10 kHz units
+  uint32_t sclkMax10kHz;   // max SCLK in 10 kHz units
+} VcnPmDpmTableOut;
+
 _Static_assert(sizeof(VcnPmActivateIn) == 48, "VcnPmActivateIn must be 48 bytes");
+_Static_assert(sizeof(VcnPmTempIn) == 24, "VcnPmTempIn must be 24 bytes");
+_Static_assert(sizeof(VcnPmTempOut) == 16, "VcnPmTempOut must be 16 bytes");
+_Static_assert(sizeof(VcnPmDpmTableIn) == 24, "VcnPmDpmTableIn must be 24 bytes");
+_Static_assert(sizeof(VcnPmDpmTableOut) == 40, "VcnPmDpmTableOut must be 40 bytes");
 _Static_assert(__builtin_offsetof(VcnPmRequestIn, clientType) == 16 + 16,
                "clientType offset");
 _Static_assert(__builtin_offsetof(VcnPmRequestIn, minMclk) == 16 + 36,
@@ -152,6 +190,9 @@ static inline uint32_t vcnpm_floor_dclk_mhz(uint32_t floor) {
 bool vcnpm_chip_levels_for_device(uint32_t pciDeviceId, VcnPmChipLevels* out);
 bool vcnpm_floor_fits_chip(uint32_t floor, const VcnPmChipLevels* levels);
 uint32_t vcnpm_default_floor_for_device(uint32_t pciDeviceId);
+// Computes a safe packed clock floor strictly inside (min..top] for both
+// VCLK and DCLK (returns VCNPM_DEFAULT_FLOOR when it fits).
+uint32_t vcnpm_compute_safe_floor(const VcnPmChipLevels* levels);
 
 // ---- Transport abstraction (real IOKit or host test mock) -------------------
 
@@ -209,6 +250,33 @@ VcnPmStatus vcnpm_acquire_floor(VcnPmSession* session,
                                 const VcnPmFloorRequest* req,
                                 VcnPmRequestOut* pmOut);
 VcnPmStatus vcnpm_release_floor(VcnPmSession* session);
+
+// Read-only telemetry & dynamic DPM discovery (safe without arming).
+void vcnpm_build_temp_req(uint32_t controllerIdx, VcnPmTempIn* out);
+void vcnpm_build_dpm_table_req(uint32_t domainMask, VcnPmDpmTableIn* out);
+VcnPmStatus vcnpm_query_temperature(VcnPmSession* session,
+                                    uint32_t controllerIdx,
+                                    int32_t* outMilliC);
+VcnPmStatus vcnpm_query_dpm_levels(VcnPmSession* session,
+                                   VcnPmChipLevels* outLevels,
+                                   bool* outFromHardware);
+
+// Hysteresis thermal guard for active clock floors.
+typedef struct {
+  int32_t tripMilliC;     // release floor at or above this temp (e.g. 95000)
+  int32_t resumeMilliC;   // re-acquire at or below this temp (e.g. 85000)
+  bool throttled;         // currently backed off due to thermal trip
+  uint32_t tripCount;     // number of thermal back-offs observed
+  int32_t lastTempMilliC; // last measured temperature
+  VcnPmFloorRequest savedReq;
+} VcnPmThermalGuard;
+
+void vcnpm_thermal_guard_init(VcnPmThermalGuard* g, int32_t tripMilliC,
+                              int32_t resumeMilliC,
+                              const VcnPmFloorRequest* req);
+VcnPmStatus vcnpm_thermal_guard_step(VcnPmThermalGuard* g,
+                                     VcnPmSession* session,
+                                     int32_t* outTempMilliC);
 
 const char* vcnpm_status_string(VcnPmStatus status);
 

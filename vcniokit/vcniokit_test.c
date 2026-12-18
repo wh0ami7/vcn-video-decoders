@@ -206,10 +206,73 @@ static void test_mock_transport_and_guard(void) {
   vcniokit_gpu_armed = 0;
 }
 
+static int mock_destroy_cb(void* ctx, uint32_t instance, uint32_t handle) {
+  (void)instance;
+  (void)handle;
+  int* calls = (int*)ctx;
+  (*calls)++;
+  return 0;
+}
+
+static void test_watchdog_and_jpeg_probe(void) {
+  // 1. Watchdog timeout -> clean destroy -> quarantine -> wake reset.
+  VcnWatchdog wd;
+  vcn_watchdog_init(&wd, 2u);
+  int destroys = 0;
+  assert(vcn_watchdog_instance_usable(&wd, 0u));
+  vcn_watchdog_record_submit(&wd, 0u);
+  assert(vcn_watchdog_handle_timeout(&wd, 0u, 0xABCDu, mock_destroy_cb,
+                                     &destroys) == 0);
+  assert(destroys == 1 && wd.inst[0].health == VCN_ENGINE_DEGRADED);
+  assert(vcn_watchdog_instance_usable(&wd, 0u));
+
+  // Second consecutive timeout quarantines VCN0 while VCN1 stays healthy.
+  assert(vcn_watchdog_handle_timeout(&wd, 0u, 0xABCDu, mock_destroy_cb,
+                                     &destroys) == 0);
+  assert(destroys == 2 && wd.inst[0].health == VCN_ENGINE_QUARANTINED);
+  assert(!vcn_watchdog_instance_usable(&wd, 0u));
+  assert(vcn_watchdog_instance_usable(&wd, 1u));
+
+  // Wake reset restores engine health.
+  vcn_watchdog_on_wake_reset(&wd);
+  assert(vcn_watchdog_instance_usable(&wd, 0u));
+  assert(wd.inst[0].destroyRecoveries == 2u);
+
+  // 2. JPEG PACKETJ cleanroom builder.
+  uint32_t jbuf[16];
+  VcnIbWriter w;
+  vcn_ib_init(&w, jbuf, 16);
+  assert(vcn_jpeg_emit_reg_write(&w, VCN_JPEG_REG_PITCH_INTERNAL, 2048u));
+  assert(vcn_jpeg_emit_nop(&w, 2u));
+  assert(w.lenDw == 4u);
+  assert((jbuf[0] & 0x3FFFFu) == VCN_JPEG_REG_PITCH_INTERNAL);
+  assert(jbuf[1] == 2048u);
+  assert(((jbuf[2] >> 24) & 0xFu) == VCN_JPEG_PACKETJ_TYPE6);
+
+  // 3. Userspace JPEG channel probe (default selectors -> kext fallback).
+  MockIOKit m;
+  memset(&m, 0, sizeof(m));
+  VcnIOKitTransport t;
+  memset(&t, 0, sizeof(t));
+  t.call = mock_call;
+  t.close = mock_close;
+  t.ctx = &m;
+  t.pciDeviceId = 0x73BFu;
+  t.selectors = vcniokit_default_selectors();
+  VcnIOKitClient* c = NULL;
+  assert(vcniokit_open_with_transport(&t, &c) == VCNIOKIT_OK);
+  VcnJpegProbeResult jp;
+  assert(vcniokit_probe_jpeg_channel(c, &jp) == VCNIOKIT_OK);
+  assert(jp.hardwareHasJpegBlock && jp.requiresKextFallback &&
+         !jp.directUserspaceChannelReady);
+  vcniokit_close(c);
+}
+
 int main(void) {
   test_scheduler_av1_vcn0_invariant();
   test_ib_builders_and_checksum();
   test_mock_transport_and_guard();
+  test_watchdog_and_jpeg_probe();
   printf("PASS vcniokit_test\n");
   return 0;
 }

@@ -454,6 +454,32 @@ VcnEncStatus vcnenc_set_gop_length(VcnEnc* enc, uint32_t gopLength) {
   return VCNENC_OK;
 }
 
+VcnEncStatus vcnenc_set_qp(VcnEnc* enc, uint32_t qpI, uint32_t qpP) {
+  if (!enc || qpI > 51u || qpP > 51u) return VCNENC_ERR_INVALID_ARG;
+  enc->cfg.qpI = qpI;
+  enc->cfg.qpP = qpP;
+  enc->rcDirty = true;
+  return VCNENC_OK;
+}
+
+VcnEncStatus vcnenc_set_multipass_phase(VcnEnc* enc,
+                                        VcnEncMultiPassPhase phase) {
+  if (!enc) return VCNENC_ERR_INVALID_ARG;
+  enc->cfg.multiPassPhase = phase;
+  enc->rcDirty = true;
+  return VCNENC_OK;
+}
+
+void vcnenc_packet_to_pass1_record(const VcnEncPacket* pkt,
+                                   VcnEncPass1Record* outRec) {
+  if (!pkt || !outRec) return;
+  uint32_t bytes =
+      (pkt->bitstreamBytes > UINT32_MAX) ? UINT32_MAX : (uint32_t)pkt->bitstreamBytes;
+  vcnenc_mp_record_init(outRec, pkt->frameNumber, pkt->isKeyFrame,
+                        pkt->sceneCutDetected, bytes, pkt->avgQp, pkt->ptsValue,
+                        pkt->ptsTimescale, pkt->durValue, pkt->durTimescale);
+}
+
 void vcnenc_notify_wake(VcnEnc* enc) {
   if (!enc) return;
   vcn_sched_notify_wake(&enc->sched);
@@ -473,8 +499,8 @@ VcnEncStatus vcnenc_submit_frame(VcnEnc* enc, const VcnEncFrameInput* input) {
   }
 
   uint32_t gop = enc->cfg.gopLength ? enc->cfg.gopLength : 60u;
-  bool isKeyFrame = enc->forceNextIdr || input->forceKeyFrame ||
-                    (enc->frameIndex % gop) == 0u;
+  bool isKeyFrame = enc->cfg.stillImageTileMode || enc->forceNextIdr ||
+                    input->forceKeyFrame || (enc->frameIndex % gop) == 0u;
 
   uint32_t slotIdx = enc->tailSlot;
   EncSlot* slot = &enc->slots[slotIdx];
@@ -593,6 +619,8 @@ VcnEncStatus vcnenc_poll_complete(VcnEnc* enc, VcnEncPacket* outPacket) {
   outPacket->fenceSeq = slot->fenceSeq;
   outPacket->bitstreamData = bs;
   outPacket->bitstreamBytes = bsLen;
+  outPacket->avgQp = slot->isKeyFrame ? enc->cfg.qpI : enc->cfg.qpP;
+  outPacket->sceneCutDetected = slot->isKeyFrame && slot->frameNumber > 0u;
   outPacket->ptsValue = slot->ptsValue;
   outPacket->ptsTimescale = slot->ptsTimescale;
   outPacket->durValue = slot->durValue;

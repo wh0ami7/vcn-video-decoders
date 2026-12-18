@@ -181,3 +181,31 @@ bool vcn_enc_build_destroy_ib(VcnIbWriter* w, uint32_t sessionHandle,
   return build_session_op_ib(w, sessionHandle, sessionCtxAddr,
                              VCN_ENC_IB_OP_CLOSE_SESSION, unifiedQueue);
 }
+
+uint32_t vcn_jpeg_make_packetj_hdr(uint32_t regOffset, uint32_t type,
+                                   uint32_t cond, uint32_t count) {
+  // Linux amdgpu PACKETJ(reg, r, cond, type):
+  //   bits [17:0]  = regOffset
+  //   bits [19:18] = r (0)
+  //   bits [23:20] = cond
+  //   bits [27:24] = type
+  //   bits [31:28] = count (for NOP / burst)
+  return (regOffset & 0x3FFFFu) | ((cond & 0xFu) << 20) |
+         ((type & 0xFu) << 24) | ((count & 0xFu) << 28);
+}
+
+bool vcn_jpeg_emit_reg_write(VcnIbWriter* w, uint32_t regOffset,
+                             uint32_t value) {
+  uint32_t hdr =
+      vcn_jpeg_make_packetj_hdr(regOffset, VCN_JPEG_PACKETJ_TYPE0, 0u, 0u);
+  return vcn_ib_put(w, hdr) && vcn_ib_put(w, value);
+}
+
+bool vcn_jpeg_emit_nop(VcnIbWriter* w, uint32_t countDw) {
+  if (countDw == 0) return true;
+  uint32_t hdr = vcn_jpeg_make_packetj_hdr(0u, VCN_JPEG_PACKETJ_TYPE6, 0u, 0u);
+  for (uint32_t i = 0; i < countDw; i++) {
+    if (!vcn_ib_put(w, hdr)) return false;
+  }
+  return true;
+}
