@@ -87,12 +87,12 @@ static uint32_t align_up(uint32_t v, uint32_t a) {
 static uint32_t preset_opcode(VcnEncPreset preset) {
   switch (preset) {
     case VCNENC_PRESET_SPEED:
-      return VCN_ENC_IB_OP_SET_SPEED_ENCODING_MODE;
+      return RENCODE_IB_OP_SET_SPEED_ENCODING_MODE;
     case VCNENC_PRESET_QUALITY:
-      return VCN_ENC_IB_OP_SET_QUALITY_ENCODING_MODE;
+      return RENCODE_IB_OP_SET_QUALITY_ENCODING_MODE;
     case VCNENC_PRESET_BALANCE:
     default:
-      return VCN_ENC_IB_OP_SET_BALANCE_ENCODING_MODE;
+      return RENCODE_IB_OP_SET_BALANCE_ENCODING_MODE;
   }
 }
 

@@ -216,7 +216,8 @@ static void test_h264_llrc_and_dynamic_rc(void) {
   assert(rcPic[8] == 0u);  // filler disabled for LLRC
 
   assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_INITIALIZE));
-  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_SET_SPEED_ENCODING_MODE));
+  assert(
+      has_ib_op(m.lastIb, m.lastIbLen, RENCODE_IB_OP_SET_SPEED_ENCODING_MODE));
   assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_ENCODE));
 
   // Submit 2nd frame with dynamic bitrate change -> triggers OP_INIT_RC again.
@@ -288,6 +289,27 @@ static void test_hevc10_gt4k_and_wake_recovery(void) {
   assert(m.lastIb[1] == VCN_IB_TYPE_SIGNATURE);
   assert(m.lastIb[2] == vcn_uq_compute_checksum(&m.lastIb[4], m.lastIb[3]));
 
+  // The IDs are VCN 2/3's (Mesa RENCODE_V2_IB_PARAM_*): feedback 0x15, not
+  // VCN 1's 0x10 (intra refresh on VCN 2/3), context 0x11, not 0x0D (output
+  // format on VCN 2/3).
+  _Static_assert(RENCODE_IB_PARAM_DIRECT_OUTPUT_NALU == 0x0A, "nalu");
+  _Static_assert(RENCODE_IB_PARAM_SLICE_HEADER == 0x0B, "slice header");
+  _Static_assert(RENCODE_IB_PARAM_INPUT_FORMAT == 0x0C, "input format");
+  _Static_assert(RENCODE_IB_PARAM_OUTPUT_FORMAT == 0x0D, "output format");
+  _Static_assert(RENCODE_IB_PARAM_ENCODE_PARAMS == 0x0F, "encode params");
+  _Static_assert(RENCODE_IB_PARAM_ENCODE_CONTEXT_BUFFER == 0x11, "context");
+  _Static_assert(RENCODE_IB_PARAM_VIDEO_BITSTREAM_BUFFER == 0x12, "bitstream");
+  _Static_assert(RENCODE_IB_PARAM_FEEDBACK_BUFFER == 0x15, "feedback");
+  _Static_assert(RENCODE_COLOR_VOLUME_G2084_BT2020 == 514, "PQ BT.2020");
+  _Static_assert(RENCODE_IB_OP_SET_QUALITY_ENCODING_MODE == 0x01000008,
+                 "quality mode");
+  assert(find_ib_param(m.lastIb, m.lastIbLen, 0x15u));
+  assert(find_ib_param(m.lastIb, m.lastIbLen, 0x11u));
+  assert(find_ib_param(m.lastIb, m.lastIbLen, 0x12u));
+  assert(!find_ib_param(m.lastIb, m.lastIbLen, 0x20u));
+  assert(!find_ib_param(m.lastIb, m.lastIbLen, 0x21u));
+  assert(!find_ib_param(m.lastIb, m.lastIbLen, 0x22u));
+
   // Verify 10-bit P010 input/output formats & PQ/BT.2020 color volume.
   const uint32_t* inFmt =
       find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_INPUT_FORMAT);
@@ -307,7 +329,8 @@ static void test_hevc10_gt4k_and_wake_recovery(void) {
   assert(deblock[0] == 1u);
   assert((int32_t)deblock[4] == -2);
   assert((int32_t)deblock[5] == 3);
-  assert(has_ib_op(m.lastIb, m.lastIbLen, VCN_ENC_IB_OP_SET_QUALITY_ENCODING_MODE));
+  assert(has_ib_op(m.lastIb, m.lastIbLen,
+                   RENCODE_IB_OP_SET_QUALITY_ENCODING_MODE));
 
   VcnEncPacket pkt;
   assert(vcnenc_poll_complete(enc, &pkt) == VCNENC_OK);
