@@ -81,7 +81,7 @@ pooltile() {
   "${B}/pooltiletest" > "${B}/pooltiletest.txt" ||
     { cat "${B}/pooltiletest.txt"; return 1; }
 }
-check "VT pool invariants, decoder properties, and no AVIF tile decode" pooltile
+check "VT pool invariants, decoder properties, and AVIF tile decode" pooltile
 jpeg_session() {
   "${B}/jpegtest" > "${B}/jpegtest.txt" ||
     { grep -v ^PASS "${B}/jpegtest.txt"; return 1; }

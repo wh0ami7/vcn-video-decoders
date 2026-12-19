@@ -69,9 +69,14 @@ typedef struct {
   OSStatus (*finishDelayedFrames)(VTVideoDecoderRef);
   OSStatus (*startTileSession)(VTVideoDecoderRef, VTTileDecoderSession,
                                CMVideoFormatDescriptionRef);
+  // The tile's sample, two values VideoToolbox passes on from the client
+  // (CMPhoto: 0, and the tile's width | height << 32), the destination
+  // buffer, where in it the picture goes (x in the low 31 bits, y in the
+  // high 32), the flags.
   OSStatus (*decodeTile)(VTVideoDecoderRef, VTTileDecoderFrame,
-                         CMBlockBufferRef, size_t, size_t, CVPixelBufferRef,
-                         void*, VTDecodeFrameFlags, VTDecodeInfoFlags*);
+                         CMSampleBufferRef, uint64_t, uint64_t,
+                         CVPixelBufferRef, uint64_t, VTDecodeFrameFlags,
+                         VTDecodeInfoFlags*);
   void* reserved[4];
 } VTVideoDecoderClass;
 #pragma pack(pop)
@@ -103,6 +108,16 @@ extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession,
                                                  VTVideoDecoderFrame, OSStatus,
                                                  VTDecodeInfoFlags,
                                                  CVImageBufferRef);
+// The first dictionary holds pixel buffer attributes for the destination
+// buffers, the second the kVTTileDecoderRequirement_* values (none here).
+extern OSStatus VTTileDecoderSessionSetTileDecodeRequirements(
+    VTTileDecoderSession, CFDictionaryRef, CFDictionaryRef);
+// The image is the destination buffer the tile was decoded into (NULL: the
+// one VideoToolbox passed, which it retains until the tile is emitted).
+extern OSStatus VTTileDecoderSessionEmitDecodedTile(VTTileDecoderSession,
+                                                    VTTileDecoderFrame,
+                                                    OSStatus, VTDecodeInfoFlags,
+                                                    CVImageBufferRef);
 
 // ---- decoder instance
 // ----------------------------------------------------------------------
@@ -116,6 +131,8 @@ extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession,
 // closed, and emit nothing.
 typedef struct {
   VTVideoDecoderSession session;
+  // Set by a tile session start (AVIF stills); under lock.
+  VTTileDecoderSession tileSession;
   CVPixelBufferPoolRef vtPool;
   bool vtPoolCompatible;
   bool realTime;
@@ -518,7 +535,8 @@ static OSStatus start_session(State* s, VTVideoDecoderSession session,
   // Firefox asks for IOSurfaces its GPU process can look up by ID: without
   // them it shows a black picture (vtglobal.h).
   bool global = vcn_attrs_want_global(
-      VTDecoderSessionGetDestinationPixelBufferAttributes(session));
+      session ? VTDecoderSessionGetDestinationPixelBufferAttributes(session)
+              : NULL);
   if (attrs && global) {
     CFDictionaryRef g = vcn_copy_attrs_global(attrs);
     CFRelease(attrs);
@@ -866,6 +884,213 @@ static OSStatus dec_finish_delayed_frames(VTVideoDecoderRef dec) {
   return noErr;
 }
 
+// ---- Tile decode (VTTileDecompressionSession: AVIF stills in CMPhoto) -----
+// What VideoToolbox 25G429 does (VTTileDecompressionSessionDecodeTile, and
+// Apple's GVA decoder, which implements the same entry): it keeps the
+// destination buffer of each tile until the tile is emitted, calls the
+// decoder, and ignores what the decoder returns. The decoder decodes the
+// tile's sample, writes the picture into the destination with its top left
+// corner at the point it was given, and emits the tile; VideoToolbox then
+// hands the destination to the client. A tile that is never emitted is
+// waited for forever (ImageIO hangs), so every path below emits it once.
+
+// The destination formats the picture can be copied into as it is: 4:2:0
+// biplanar of the decoder's depth, video or full range (the range only tags
+// the same sample values). CMPhoto takes the first one, and reads the samples
+// in the range that format names, so the image's own range goes first, as
+// Apple's GVA decoder orders it (FullRangeVideo of the format description).
+static CFDictionaryRef copy_tile_attributes(bool tenBit, bool fullRange) {
+  int32_t video =
+      (int32_t)(tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                       : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+  int32_t full =
+      (int32_t)(tenBit ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                       : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+  int32_t f[2] = {fullRange ? full : video, fullRange ? video : full};
+  CFNumberRef n[2] = {CFNumberCreate(NULL, kCFNumberSInt32Type, &f[0]),
+                      CFNumberCreate(NULL, kCFNumberSInt32Type, &f[1])};
+  CFArrayRef formats = n[0] && n[1] ? CFArrayCreate(NULL, (const void**)n, 2,
+                                                    &kCFTypeArrayCallBacks)
+                                    : NULL;
+  CFDictionaryRef io =
+      CFDictionaryCreate(NULL, NULL, NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                         &kCFTypeDictionaryValueCallBacks);
+  CFDictionaryRef d = NULL;
+  if (formats && io) {
+    const void* k[] = {kCVPixelBufferPixelFormatTypeKey,
+                       kCVPixelBufferIOSurfacePropertiesKey};
+    const void* v[] = {formats, io};
+    d = CFDictionaryCreate(NULL, k, v, 2, &kCFTypeDictionaryKeyCallBacks,
+                           &kCFTypeDictionaryValueCallBacks);
+  }
+  for (int i = 0; i < 2; i++)
+    if (n[i]) CFRelease(n[i]);
+  if (formats) CFRelease(formats);
+  if (io) CFRelease(io);
+  return d;
+}
+
+// Bytes per sample of a 4:2:0 biplanar format the tile copy takes; 0 for any
+// other format.
+static size_t tile_sample_bytes(OSType f) {
+  switch (f) {
+    case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
+      return 1;
+    case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange:
+    case kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
+      return 2;
+    default:
+      return 0;
+  }
+}
+
+// Writes the decoded picture into dst with its top left corner at (x, y),
+// clipped to dst, sample for sample. Both must be 4:2:0 biplanar with the
+// same sample size, and the corner must sit on a chroma sample.
+static OSStatus tile_copy(CVPixelBufferRef pic, CVPixelBufferRef dst,
+                          uint64_t x, uint64_t y) {
+  size_t bps = tile_sample_bytes(CVPixelBufferGetPixelFormatType(pic));
+  if (!bps || bps != tile_sample_bytes(CVPixelBufferGetPixelFormatType(dst)) ||
+      CVPixelBufferGetPlaneCount(pic) != 2 ||
+      CVPixelBufferGetPlaneCount(dst) != 2)
+    return kVTVideoDecoderUnsupportedDataFormatErr;
+  size_t dw = CVPixelBufferGetWidthOfPlane(dst, 0),
+         dh = CVPixelBufferGetHeightOfPlane(dst, 0);
+  if (x >= dw || y >= dh || (x & 1) || (y & 1)) return kVTParameterErr;
+  size_t w = CVPixelBufferGetWidthOfPlane(pic, 0),
+         h = CVPixelBufferGetHeightOfPlane(pic, 0);
+  if (w > dw - x) w = dw - x;
+  if (h > dh - y) h = dh - y;
+  // Chroma: the pairs that cover the luma copied, within both buffers.
+  size_t cw = (w + 1) / 2, ch = (h + 1) / 2;
+  if (cw > CVPixelBufferGetWidthOfPlane(pic, 1)) return kVTParameterErr;
+  if (ch > CVPixelBufferGetHeightOfPlane(pic, 1)) return kVTParameterErr;
+  if (x / 2 + cw > CVPixelBufferGetWidthOfPlane(dst, 1) ||
+      y / 2 + ch > CVPixelBufferGetHeightOfPlane(dst, 1))
+    return kVTParameterErr;
+  if (CVPixelBufferLockBaseAddress(pic, kCVPixelBufferLock_ReadOnly))
+    return kVTVideoDecoderMalfunctionErr;
+  if (CVPixelBufferLockBaseAddress(dst, 0)) {
+    CVPixelBufferUnlockBaseAddress(pic, kCVPixelBufferLock_ReadOnly);
+    return kVTVideoDecoderMalfunctionErr;
+  }
+  OSStatus r = noErr;
+  const uint8_t* sy = CVPixelBufferGetBaseAddressOfPlane(pic, 0);
+  const uint8_t* sc = CVPixelBufferGetBaseAddressOfPlane(pic, 1);
+  uint8_t* ty = CVPixelBufferGetBaseAddressOfPlane(dst, 0);
+  uint8_t* tc = CVPixelBufferGetBaseAddressOfPlane(dst, 1);
+  if (!sy || !sc || !ty || !tc) {
+    r = kVTVideoDecoderMalfunctionErr;
+  } else {
+    size_t sp = CVPixelBufferGetBytesPerRowOfPlane(pic, 0),
+           scp = CVPixelBufferGetBytesPerRowOfPlane(pic, 1),
+           tp = CVPixelBufferGetBytesPerRowOfPlane(dst, 0),
+           tcp = CVPixelBufferGetBytesPerRowOfPlane(dst, 1);
+    for (size_t row = 0; row < h; row++)
+      memcpy(ty + (y + row) * tp + x * bps, sy + row * sp, w * bps);
+    for (size_t row = 0; row < ch; row++)
+      memcpy(tc + (y / 2 + row) * tcp + x * bps, sc + row * scp, cw * 2 * bps);
+  }
+  CVPixelBufferUnlockBaseAddress(dst, 0);
+  CVPixelBufferUnlockBaseAddress(pic, kCVPixelBufferLock_ReadOnly);
+  return r;
+}
+
+static OSStatus dec_start_tile_session(VTVideoDecoderRef dec,
+                                       VTTileDecoderSession tileSession,
+                                       CMVideoFormatDescriptionRef fmt) {
+  if (!tileSession || !fmt) return kVTParameterErr;
+  State* s = state_enter(dec);
+  if (!s) return kVTInvalidSessionErr;
+  // The same checks as a video session: a format the engine cannot decode
+  // (4:4:4, monochrome, 12-bit) is refused here, and VideoToolbox gives the
+  // tile session to the next decoder.
+  OSStatus r = start_session(s, NULL, fmt);
+  if (!r) {
+    pthread_mutex_lock(&s->lock);
+    s->tileSession = tileSession;
+    bool tenBit = s->tenBit;
+    pthread_mutex_unlock(&s->lock);
+    CFBooleanRef fr = CMFormatDescriptionGetExtension(
+        fmt, kCMFormatDescriptionExtension_FullRangeVideo);
+    bool fullRange =
+        fr && CFGetTypeID(fr) == CFBooleanGetTypeID() && CFBooleanGetValue(fr);
+    CFDictionaryRef attrs = copy_tile_attributes(tenBit, fullRange);
+    if (attrs) {
+      VTTileDecoderSessionSetTileDecodeRequirements(tileSession, attrs, NULL);
+      CFRelease(attrs);
+    }
+  }
+  state_release(s);
+  return r;
+}
+
+static OSStatus dec_decode_tile(VTVideoDecoderRef dec, VTTileDecoderFrame tile,
+                                CMSampleBufferRef sbuf, uint64_t unused1,
+                                uint64_t unused2, CVPixelBufferRef dst,
+                                uint64_t dstOrigin, VTDecodeFrameFlags flags,
+                                VTDecodeInfoFlags* infoOut) {
+  (void)unused1;
+  (void)unused2;
+  (void)flags;  // decoded before this returns, also when asked for async
+  if (infoOut) *infoOut = 0;
+  State* s = state_enter(dec);
+  if (!s) return kVTInvalidSessionErr;  // finalized: no session to emit to
+  pthread_mutex_lock(&s->lock);
+  VTTileDecoderSession ts = s->tileSession;
+  pthread_mutex_unlock(&s->lock);
+  if (!ts) {
+    state_release(s);
+    return kVTInvalidSessionErr;
+  }
+  bool entered = enter_call(s, true);
+  OSStatus status = entered ? noErr : kVTInvalidSessionErr;
+  CMBlockBufferRef bb = sbuf ? CMSampleBufferGetDataBuffer(sbuf) : NULL;
+  size_t len = bb ? CMBlockBufferGetDataLength(bb) : 0;
+  uint8_t* copy = NULL;
+  char* ptr = NULL;
+  if (!status && !dst) status = kVTParameterErr;
+  if (!status && (!len || len > kMaxSampleBytes))
+    status = kVTVideoDecoderBadDataErr;
+  if (!status) {
+    if (!CMBlockBufferIsRangeContiguous(bb, 0, len) ||
+        CMBlockBufferGetDataPointer(bb, 0, NULL, NULL, &ptr) || !ptr) {
+      copy = malloc(len);
+      if (!copy)
+        status = kVTAllocationFailedErr;
+      else if (CMBlockBufferCopyDataBytes(bb, 0, len, copy))
+        status = kVTVideoDecoderBadDataErr;
+      ptr = (char*)copy;
+    }
+  }
+  pthread_mutex_lock(&s->lock);
+  if (!status && (!s->vcn || s->invalidated)) status = kVTInvalidSessionErr;
+  if (!status &&
+      vcnav1_decode(s->vcn, (const uint8_t*)ptr, len, 0, on_output, s)) {
+    os_log_error(logger(), "tile: %{public}s", vcnav1_last_error(s->vcn));
+    int failure = vcnav1_failure(s->vcn);
+    status = decode_status(failure);
+    if (failure == VCNAV1_FAIL_DEVICE) {
+      pthread_mutex_lock(&s->meta);
+      s->broken = true;
+      pthread_mutex_unlock(&s->meta);
+    }
+  }
+  CVPixelBufferRef pic = s->lastFrame;
+  s->lastFrame = NULL;
+  pthread_mutex_unlock(&s->lock);
+  free(copy);
+  if (!status && !pic) status = kVTVideoDecoderBadDataErr;  // nothing shown
+  if (!status)
+    status = tile_copy(pic, dst, dstOrigin & 0x7FFFFFFF, dstOrigin >> 32);
+  if (pic) CVPixelBufferRelease(pic);
+  VTTileDecoderSessionEmitDecodedTile(ts, tile, status, 0, dst);
+  if (entered) leave_call(s);
+  state_release(s);
+  return status;
+}
+
 static const CMBaseClass kBaseClass = {
     .version = 1,
     .derivedStorageSize = sizeof(Storage),
@@ -883,10 +1108,8 @@ static const VTVideoDecoderClass kDecoderClass = {
     .copySupportedPropertyDictionary = dec_copy_supported_properties,
     .canAcceptFormatDescription = dec_can_accept_format,
     .finishDelayedFrames = dec_finish_delayed_frames,
-    // No tile entries: VideoToolbox's tile decode hands the decoder the
-    // client's canvas to write each tile into, and this decoder only makes
-    // whole pictures in buffers of its own. Left empty, VideoToolbox does not
-    // pick this decoder for a tile session (AVIF stills) and takes the next.
+    .startTileSession = dec_start_tile_session,
+    .decodeTile = dec_decode_tile,
 };
 
 static const VTVideoDecoderVTable kVTable = {NULL, &kBaseClass, &kDecoderClass};
