@@ -69,6 +69,24 @@ signs Resolve again ad hoc. Profiles 1 and 3, 12-bit streams and Resolve builds 
 know keep Resolve's own decoder. Checked in RyzenStatus with Resolve Studio 21.2.0 on Tahoe
 26.7.3. Details: `vcnresolve/README.md`.
 
+## Decoders 0.5.3: AVIF stills and HDR10+
+
+- **AVIF.** ImageIO and CMPhoto decode every AVIF still, grid or not, through a VideoToolbox
+  tile session: one sample and one destination buffer per tile, with the point the picture
+  goes to. The AV1 plug-in of 0.5.0 to 0.5.2 offered tile decode but read the tile's size as
+  the sample length, refused every tile and never told VideoToolbox, which waits for each tile:
+  any AVIF hung the app once VideoToolbox picked the plug-in. Now each tile is decoded on the
+  GPU, written into the destination at that point and handed back, also when it fails.
+  Formats the engine cannot decode (4:4:4, monochrome, 12-bit) are refused at the start and go
+  to Apple's decoder. On an RX 6800 XT (26.7.4, 25G429) with eight AVIFs from AOMediaCodec
+  (two grids of 5 and 20 tiles, 8 and 10-bit, video and full range), the 34 tiles are byte for
+  byte what Apple's software decoder writes.
+- **HDR10+.** The per-frame HDR10+ metadata now goes on each picture under CoreVideo's
+  `kCVImageBufferHDR10PlusDataKey` ("HDR10PlusData"), without the metadata OBU's trailing
+  bits, only on the frame it belongs to, and not at all when the client turns
+  `PropagatePerFrameHDRDisplayMetadata` off (VP9 no longer offers that property). CPU tests
+  only; no HDR10+ AV1 stream was played on a GPU.
+
 ## Decoders 0.4.1: Firefox shows the picture
 
 - Firefox played the sound of a video these decoders took and showed a black picture. Firefox
@@ -292,9 +310,25 @@ Details, limits and the command-line install are in `vcnencodefix/README.md`. Ve
 | `vcnencodefix/` | The optional encoding fix (VCNEncodeFix): kext, service, scripts, tests. `prebuilt/` holds the built package the installer embeds |
 | `vcnvtkext/` | VCNVTLoader: Lilu kext that lets Safari load the plug-ins when AMFIPass or the boot-arg don't. Optional, see its README |
 | `vcnprofilekext/` | Lilu kext that switches the GPU to the VIDEO workload profile. Measurement tool, see Status |
+| `vcnpm/`, `vcniokit/`, `vcnenc/`, `vcnmetal/`, `vcnmctf/` | Experimental, not used by the installed decoders and not run on a GPU. See "Experimental code" |
 | `tools/` | Reverse-engineering helpers (lldb dry runs, symbol and struct tools). They need Apple binaries that are not included |
 | `webtest/` | Local test pages for MSE and mediaCapabilities. The test videos are not included |
 | `userscript/` | Optional userscript that makes YouTube prefer AV1 |
+
+## Experimental code
+
+These folders build and pass their own CPU tests, but nothing in the installer, the DMG or the
+AV1/VP9 plug-ins uses them, and none has been run on a GPU. Their tests run against made-up
+transports or test backends.
+
+- `vcnpm/`: a PowerPlay client that asks the driver for a VCN clock floor from user space
+  (`vcnpm hold`). The working floor is VCNEncodeFix's kext.
+- `vcniokit/`: an IOKit transport and IB builders. Its selectors for creating a VCN context are
+  unknown (0), so it cannot submit work.
+- `vcnenc/`: H.264 and HEVC VideoToolbox encoders with no backend: every session fails. Not
+  installed. The working encoder fix is VCNEncodeFix.
+- `vcnmetal/`, `vcnmctf/`: Metal helpers (colour conversion, a noise effect that is not AV1 film
+  grain, a temporal filter) that nothing calls.
 
 ## Building
 
