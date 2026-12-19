@@ -72,8 +72,8 @@ typedef struct {
   uint32_t reserved1[2];   // +0x28..0x2F
   uint32_t vcnInstance;    // +0x30: 0 = VCN0 (engine 8), 1 = VCN1 (engine 9)
   uint32_t channelMode;    // +0x34: 0 = unified/default, 1 = dec, 2 = enc, 3 = llq
-  uint32_t minMclk;        // +0x38: 10 kHz units
-  uint32_t sclkHint;       // +0x3C
+  uint32_t reserved4;      // +0x38
+  uint32_t minMclk;        // +0x3C: 10 kHz units (AMDAccelVCNContext::init)
   uint32_t reserved2;      // +0x40
   uint32_t highPriority;   // +0x44: 1 -> pmFlags=4, else pmFlags=1
   uint32_t vclkFloor;      // +0x48: 10 kHz units (applied to VCLK & DCLK)
@@ -112,7 +112,7 @@ _Static_assert(__builtin_offsetof(VcnContextCreateInfo, pmClientHandle) == 0x20,
                "pmClientHandle offset");
 _Static_assert(__builtin_offsetof(VcnContextCreateInfo, vcnInstance) == 0x30,
                "vcnInstance offset");
-_Static_assert(__builtin_offsetof(VcnContextCreateInfo, minMclk) == 0x38,
+_Static_assert(__builtin_offsetof(VcnContextCreateInfo, minMclk) == 0x3C,
                "minMclk offset");
 _Static_assert(__builtin_offsetof(VcnContextCreateInfo, highPriority) == 0x44,
                "highPriority offset");
