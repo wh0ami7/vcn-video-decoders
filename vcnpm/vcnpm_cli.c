@@ -44,8 +44,8 @@ static int cmd_probe(void) {
   }
   uint32_t devId = vcnpm_device_id(s);
   VcnPmChipLevels levels;
-  bool fromHw = false;
-  bool known = (vcnpm_query_dpm_levels(s, &levels, &fromHw) == VCNPM_OK);
+  // The fixed per-chip table: no PowerPlay escape returns the VCN DPM levels.
+  bool known = vcnpm_chip_levels_for_device(devId, &levels);
   uint32_t defFloor = vcnpm_default_floor_for_device(devId);
   uint32_t autoFloor = known ? vcnpm_compute_safe_floor(&levels) : 0u;
   bool accessible = false;
@@ -56,10 +56,11 @@ static int cmd_probe(void) {
   printf("accelerator: %s\n", vcnpm_accelerator_name(s));
   printf("pci-device:  0x%04x (%s)\n", devId, known ? levels.family : "unknown");
   if (known) {
-    printf("clock-range: VCLK %u..%u MHz, DCLK %u..%u MHz (source=%s, validated-default=%s)\n",
-           levels.vclkMinMHz, levels.vclkTopMHz, levels.dclkMinMHz,
-           levels.dclkTopMHz, fromHw ? "live-dpm" : "table",
-           levels.validatedDefault ? "yes" : "no");
+    printf(
+        "clock-range: VCLK %u..%u MHz, DCLK %u..%u MHz (source=table, "
+        "validated-default=%s)\n",
+        levels.vclkMinMHz, levels.vclkTopMHz, levels.dclkMinMHz,
+        levels.dclkTopMHz, levels.validatedDefault ? "yes" : "no");
   }
   printf("default-floor: %u (VCLK %u MHz, DCLK %u MHz); auto-safe-floor: %u\n",
          defFloor, vcnpm_floor_vclk_mhz(defFloor), vcnpm_floor_dclk_mhz(defFloor),

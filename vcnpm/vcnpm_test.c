@@ -19,8 +19,6 @@ typedef struct {
   uint32_t ppResult;    // result field in VcnPmRequestOut
   bool supportTemp;
   int32_t tempMilliC;
-  bool supportDpmTable;
-  VcnPmDpmTableOut dpmTable;
   bool closed;
 } MockPm;
 
@@ -70,23 +68,18 @@ static int mock_call(void* ctx, uint32_t selector, const void* inBuf,
     return 0;
   }
   if (hdr->code == VCNPM_ESC_GET_TEMPERATURE) {
-    assert(inSize == sizeof(VcnPmTempIn));
+    // The request AtiPowerPlayServices::getTemperature sends: code 0x00C00010,
+    // in {8, controller}, out {size 8 set by the caller, millidegrees at +4}.
+    assert(hdr->code == 0x00C00010u);
+    assert(inSize == 24 && hdr->size == 16);
+    const VcnPmTempIn* in = (const VcnPmTempIn*)inBuf;
+    assert(in->payloadSize == 8 && in->controller == 0);
     if (!m->supportTemp) return -1;
-    assert(outBuf && outSize && *outSize >= sizeof(VcnPmTempOut));
+    assert(outBuf && outSize && *outSize == 8);
     VcnPmTempOut* out = (VcnPmTempOut*)outBuf;
-    out->size = sizeof(VcnPmTempOut);
-    out->valid = 1u;
+    assert(out->size == 8);
     out->tempMilliC = m->tempMilliC;
-    out->reserved = 0u;
-    *outSize = sizeof(VcnPmTempOut);
-    return 0;
-  }
-  if (hdr->code == VCNPM_ESC_GET_DPM_TABLE) {
-    assert(inSize == sizeof(VcnPmDpmTableIn));
-    if (!m->supportDpmTable) return -1;
-    assert(outBuf && outSize && *outSize >= sizeof(VcnPmDpmTableOut));
-    memcpy(outBuf, &m->dpmTable, sizeof(VcnPmDpmTableOut));
-    *outSize = sizeof(VcnPmDpmTableOut);
+    *outSize = 8;
     return 0;
   }
   return -2;
@@ -118,10 +111,13 @@ static void test_chip_tables(void) {
   assert(vcnpm_default_floor_for_device(0x73FF) == VCNPM_DEFAULT_FLOOR);
   assert(vcnpm_default_floor_for_device(0x73EF) == VCNPM_DEFAULT_FLOOR);
   // Navi 33 (0x73F0) and Navi 22 (0x73DF) and Navi 10 (0x731F) have no
-  // validated default floor.
+  // validated default floor, and Navi 22 has no clock levels at all.
   assert(vcnpm_default_floor_for_device(0x73F0) == 0);
   assert(vcnpm_default_floor_for_device(0x73DF) == 0);
   assert(vcnpm_default_floor_for_device(0x731F) == 0);
+  VcnPmChipLevels none;
+  assert(!vcnpm_chip_levels_for_device(0x73DF, &none));
+  assert(!vcnpm_chip_levels_for_device(0x73C3, &none));
 
   VcnPmChipLevels n10;
   assert(vcnpm_chip_levels_for_device(0x731F, &n10));
@@ -230,37 +226,30 @@ static void test_error_paths(void) {
   vcnpm_gpu_armed = 0;
 }
 
-static void test_dpm_discovery_and_thermal_guard(void) {
+static void test_temperature_and_thermal_guard(void) {
   MockPm m;
   memset(&m, 0, sizeof(m));
   m.accessible = true;
   m.supportTemp = true;
   m.tempMilliC = 72000;
-  m.supportDpmTable = true;
-  m.dpmTable.size = sizeof(VcnPmDpmTableOut);
-  m.dpmTable.valid = 1u;
-  m.dpmTable.vclkMin10kHz = 50000u;
-  m.dpmTable.vclkMax10kHz = 135000u;
-  m.dpmTable.dclkMin10kHz = 40000u;
-  m.dpmTable.dclkMax10kHz = 115000u;
 
-  VcnPmSession* s = make_session(&m, 0x73DF);  // Navi 22
+  VcnPmSession* s = make_session(&m, 0x73BF);  // Navi 21
+  int32_t milli = 0;
+  assert(vcnpm_query_temperature(s, 0u, &milli) == VCNPM_OK);
+  assert(milli == 72000);
+  // Out of range or not answered: no temperature.
+  m.tempMilliC = 200000;
+  assert(vcnpm_query_temperature(s, 0u, &milli) == VCNPM_ERR_REJECTED);
+  m.supportTemp = false;
+  assert(vcnpm_query_temperature(s, 0u, &milli) == VCNPM_ERR_IOKIT);
+  m.supportTemp = true;
+  m.tempMilliC = 72000;
+
   VcnPmChipLevels levels;
-  bool fromHw = false;
-  assert(vcnpm_query_dpm_levels(s, &levels, &fromHw) == VCNPM_OK);
-  assert(fromHw);
-  assert(levels.vclkMinMHz == 500 && levels.vclkTopMHz == 1350);
-  assert(levels.dclkMinMHz == 400 && levels.dclkTopMHz == 1150);
-
+  assert(vcnpm_chip_levels_for_device(0x73BF, &levels));
   uint32_t safeFloor = vcnpm_compute_safe_floor(&levels);
   assert(safeFloor != 0);
   assert(vcnpm_floor_fits_chip(safeFloor, &levels));
-
-  // Fallback to static table when hardware escape is unsupported.
-  m.supportDpmTable = false;
-  assert(vcnpm_query_dpm_levels(s, &levels, &fromHw) == VCNPM_OK);
-  assert(!fromHw);
-  assert(levels.vclkTopMHz == 1350);
 
   // Hysteresis thermal guard: arm, acquire, trip at 96 C, stay throttled at
   // 88 C, re-acquire at 84 C.
@@ -301,7 +290,7 @@ int main(void) {
   test_chip_tables();
   test_guard_and_acquire_release();
   test_error_paths();
-  test_dpm_discovery_and_thermal_guard();
+  test_temperature_and_thermal_guard();
   printf("PASS vcnpm_test\n");
   return 0;
 }

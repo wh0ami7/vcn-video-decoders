@@ -28,14 +28,17 @@ enum {
   VCNPM_SEL_SEND_PM_COMMAND = 258,  // 0x102 on AMDAccelVideoContext
 };
 
-// CWDDE PowerPlay escape codes (0x00C00000 | escape_index).
+// CWDDE PowerPlay escape codes (0x00C00000 | escape_index), as numbered in
+// HWLibs' PEM_CWDDEPM escape table. 0x05 is GetConfigurablePowerSources and
+// 0x57 is OD6_GetMaxClockAdjust: neither is a temperature or a clock table,
+// and no escape there returns the VCN DPM levels.
 enum {
   VCNPM_ESC_BASE = 0x00C00000u,
-  VCNPM_ESC_GET_TEMPERATURE = VCNPM_ESC_BASE | 0x05u,
+  VCNPM_ESC_GET_TEMPERATURE =
+      VCNPM_ESC_BASE | 0x10u,  // PEM_CWDDEPM_GetTemperature
   VCNPM_ESC_IS_GPU_ACCESSIBLE = VCNPM_ESC_BASE | 0x2Au,
   VCNPM_ESC_ACTIVATE_CLIENT = VCNPM_ESC_BASE | 0x34u,
   VCNPM_ESC_PM_REQUEST = VCNPM_ESC_BASE | 0x53u,
-  VCNPM_ESC_GET_DPM_TABLE = VCNPM_ESC_BASE | 0x57u,
 };
 
 // PowerPlay client identifiers.
@@ -123,6 +126,9 @@ _Static_assert(sizeof(VcnPmHeader) == 16, "VcnPmHeader must be 16 bytes");
 _Static_assert(sizeof(VcnPmAccessOut) == 12, "VcnPmAccessOut must be 12 bytes");
 _Static_assert(sizeof(VcnPmRequestIn) == 128, "VcnPmRequestIn must be 128 bytes");
 _Static_assert(sizeof(VcnPmRequestOut) == 72, "VcnPmRequestOut must be 72 bytes");
+// GetTemperature (0x10): 8 bytes in, 8 out, as AMD's own
+// AtiPowerPlayServices::getTemperature sends it (in {8, 0}, out size 8 set
+// before the call, the temperature in millidegrees at +4).
 typedef struct {
   VcnPmHeader hdr;       // +0x00 (16B)
   uint32_t payloadSize;  // +0x10: 8
@@ -130,36 +136,13 @@ typedef struct {
 } VcnPmTempIn;
 
 typedef struct {
-  uint32_t size;         // 16
-  uint32_t valid;        // non-zero when populated
+  uint32_t size;         // 8, set before the call
   int32_t tempMilliC;    // temperature in millidegrees Celsius
-  uint32_t reserved;
 } VcnPmTempOut;
-
-typedef struct {
-  VcnPmHeader hdr;       // +0x00 (16B)
-  uint32_t payloadSize;  // +0x10: 8
-  uint32_t domainMask;   // +0x14: 0 = all domains
-} VcnPmDpmTableIn;
-
-typedef struct {
-  uint32_t size;           // 40
-  uint32_t valid;          // non-zero when populated
-  uint32_t vclkMin10kHz;   // min VCLK in 10 kHz units
-  uint32_t vclkMax10kHz;   // max VCLK in 10 kHz units
-  uint32_t dclkMin10kHz;   // min DCLK in 10 kHz units
-  uint32_t dclkMax10kHz;   // max DCLK in 10 kHz units
-  uint32_t mclkMin10kHz;   // min MCLK in 10 kHz units
-  uint32_t mclkMax10kHz;   // max MCLK in 10 kHz units
-  uint32_t sclkMin10kHz;   // min SCLK in 10 kHz units
-  uint32_t sclkMax10kHz;   // max SCLK in 10 kHz units
-} VcnPmDpmTableOut;
 
 _Static_assert(sizeof(VcnPmActivateIn) == 48, "VcnPmActivateIn must be 48 bytes");
 _Static_assert(sizeof(VcnPmTempIn) == 24, "VcnPmTempIn must be 24 bytes");
-_Static_assert(sizeof(VcnPmTempOut) == 16, "VcnPmTempOut must be 16 bytes");
-_Static_assert(sizeof(VcnPmDpmTableIn) == 24, "VcnPmDpmTableIn must be 24 bytes");
-_Static_assert(sizeof(VcnPmDpmTableOut) == 40, "VcnPmDpmTableOut must be 40 bytes");
+_Static_assert(sizeof(VcnPmTempOut) == 8, "VcnPmTempOut must be 8 bytes");
 _Static_assert(__builtin_offsetof(VcnPmRequestIn, clientType) == 16 + 16,
                "clientType offset");
 _Static_assert(__builtin_offsetof(VcnPmRequestIn, minMclk) == 16 + 36,
@@ -251,15 +234,11 @@ VcnPmStatus vcnpm_acquire_floor(VcnPmSession* session,
                                 VcnPmRequestOut* pmOut);
 VcnPmStatus vcnpm_release_floor(VcnPmSession* session);
 
-// Read-only telemetry & dynamic DPM discovery (safe without arming).
+// Read-only telemetry (safe without arming).
 void vcnpm_build_temp_req(uint32_t controllerIdx, VcnPmTempIn* out);
-void vcnpm_build_dpm_table_req(uint32_t domainMask, VcnPmDpmTableIn* out);
 VcnPmStatus vcnpm_query_temperature(VcnPmSession* session,
                                     uint32_t controllerIdx,
                                     int32_t* outMilliC);
-VcnPmStatus vcnpm_query_dpm_levels(VcnPmSession* session,
-                                   VcnPmChipLevels* outLevels,
-                                   bool* outFromHardware);
 
 // Hysteresis thermal guard for active clock floors.
 typedef struct {

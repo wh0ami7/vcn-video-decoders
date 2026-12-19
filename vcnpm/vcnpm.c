@@ -55,15 +55,8 @@ bool vcnpm_chip_levels_for_device(uint32_t pciDeviceId, VcnPmChipLevels* out) {
     out->validatedDefault = true;
     return true;
   }
-  if ((pciDeviceId & 0xFFF0u) == 0x73D0u) {
-    out->family = "Navi 22";
-    out->vclkMinMHz = 500;
-    out->vclkTopMHz = 1350;
-    out->dclkMinMHz = 400;
-    out->dclkTopMHz = 1150;
-    out->validatedDefault = false;
-    return true;
-  }
+  // Navi 22 (RX 6700/6750) is left out until its VCN clock levels are read
+  // from a real card: no values are guessed for it.
   if ((pciDeviceId & 0xFFF0u) == 0x7310u) {
     out->family = "Navi 10";
     out->vclkMinMHz = 363;
@@ -128,15 +121,6 @@ void vcnpm_build_temp_req(uint32_t controllerIdx, VcnPmTempIn* out) {
   out->hdr.code = VCNPM_ESC_GET_TEMPERATURE;
   out->payloadSize = (uint32_t)(sizeof(VcnPmTempIn) - sizeof(VcnPmHeader));
   out->controller = controllerIdx;
-}
-
-void vcnpm_build_dpm_table_req(uint32_t domainMask, VcnPmDpmTableIn* out) {
-  if (!out) return;
-  memset(out, 0, sizeof(*out));
-  out->hdr.size = (uint32_t)sizeof(VcnPmHeader);
-  out->hdr.code = VCNPM_ESC_GET_DPM_TABLE;
-  out->payloadSize = (uint32_t)(sizeof(VcnPmDpmTableIn) - sizeof(VcnPmHeader));
-  out->domainMask = domainMask;
 }
 
 void vcnpm_build_access_req(VcnPmHeader* out) {
@@ -518,66 +502,20 @@ VcnPmStatus vcnpm_query_temperature(VcnPmSession* session,
   *outMilliC = 0;
   VcnPmTempIn req;
   vcnpm_build_temp_req(controllerIdx, &req);
-  VcnPmTempOut out;
-  memset(&out, 0, sizeof(out));
+  VcnPmTempOut out = {.size = (uint32_t)sizeof(VcnPmTempOut)};
   size_t outSize = sizeof(out);
   int kr = session->transport.call(session->transport.ctx,
                                    VCNPM_SEL_SEND_PM_COMMAND, &req, sizeof(req),
                                    &out, &outSize);
   if (kr != 0) return VCNPM_ERR_IOKIT;
-  if (outSize < sizeof(out) || !out.valid) return VCNPM_ERR_REJECTED;
+  if (outSize < sizeof(out) || out.size != sizeof(out))
+    return VCNPM_ERR_REJECTED;
   // Sanity-check temperature range (-40 C .. 150 C).
   if (out.tempMilliC < -40000 || out.tempMilliC > 150000) {
     return VCNPM_ERR_REJECTED;
   }
   *outMilliC = out.tempMilliC;
   return VCNPM_OK;
-}
-
-VcnPmStatus vcnpm_query_dpm_levels(VcnPmSession* session,
-                                   VcnPmChipLevels* outLevels,
-                                   bool* outFromHardware) {
-  if (!session || !outLevels) return VCNPM_ERR_INVALID_ARG;
-  if (outFromHardware) *outFromHardware = false;
-  memset(outLevels, 0, sizeof(*outLevels));
-
-  VcnPmDpmTableIn req;
-  vcnpm_build_dpm_table_req(0u, &req);
-  VcnPmDpmTableOut out;
-  memset(&out, 0, sizeof(out));
-  size_t outSize = sizeof(out);
-  int kr = session->transport.call(session->transport.ctx,
-                                   VCNPM_SEL_SEND_PM_COMMAND, &req, sizeof(req),
-                                   &out, &outSize);
-  if (kr == 0 && outSize >= sizeof(out) && out.valid &&
-      out.vclkMax10kHz > out.vclkMin10kHz &&
-      out.dclkMax10kHz > out.dclkMin10kHz) {
-    uint32_t vMin = out.vclkMin10kHz / 100u;
-    uint32_t vMax = out.vclkMax10kHz / 100u;
-    uint32_t dMin = out.dclkMin10kHz / 100u;
-    uint32_t dMax = out.dclkMax10kHz / 100u;
-    if (vMin > 0 && vMax <= 4000u && dMin > 0 && dMax <= 4000u) {
-      outLevels->family = "Live DPM Table";
-      outLevels->vclkMinMHz = (uint16_t)vMin;
-      outLevels->vclkTopMHz = (uint16_t)vMax;
-      outLevels->dclkMinMHz = (uint16_t)dMin;
-      outLevels->dclkTopMHz = (uint16_t)dMax;
-      outLevels->validatedDefault = false;
-      VcnPmChipLevels known;
-      if (vcnpm_chip_levels_for_device(session->transport.pciDeviceId, &known)) {
-        outLevels->family = known.family;
-        outLevels->validatedDefault = known.validatedDefault;
-      }
-      if (outFromHardware) *outFromHardware = true;
-      return VCNPM_OK;
-    }
-  }
-
-  // Fallback to static per-ASIC clock table.
-  if (vcnpm_chip_levels_for_device(session->transport.pciDeviceId, outLevels)) {
-    return VCNPM_OK;
-  }
-  return VCNPM_ERR_REJECTED;
 }
 
 void vcnpm_thermal_guard_init(VcnPmThermalGuard* g, int32_t tripMilliC,
