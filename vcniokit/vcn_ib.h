@@ -75,9 +75,10 @@ enum {
   VCN_JPEG_REG_PITCH_INTERNAL = 0x401Fu,
 };
 uint32_t vcn_jpeg_make_packetj_hdr(uint32_t regOffset, uint32_t type,
-                                   uint32_t cond, uint32_t count);
+                                   uint32_t cond, uint32_t r);
 bool vcn_jpeg_emit_reg_write(VcnIbWriter* w, uint32_t regOffset,
                              uint32_t value);
+// countDw must be even: each NOP is (header, 0).
 bool vcn_jpeg_emit_nop(VcnIbWriter* w, uint32_t countDw);
 
 #ifdef __cplusplus

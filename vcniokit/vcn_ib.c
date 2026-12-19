@@ -111,13 +111,14 @@ bool vcn_uq_end(VcnIbWriter* w, const VcnUnifiedIbMark* mark,
                 uint32_t* outChecksum) {
   if (!w || !mark || w->overflow || w->lenDw < mark->payloadStartDw)
     return false;
-  // Per amdgpu_vcn.c: ib_pack_in_dw covers everything from the engine-info
-  // header onward (i.e. total dwords after the 4-dword signature packet), and
-  // the checksum sums those dwords after the checksum+packSize slots.
+  // Per amdgpu_vcn.c (amdgpu_vcn_unified_ring_ib_header): ib_pack_in_dw
+  // covers everything from the engine-info header onward (the dwords after
+  // the 4-dword signature packet), the engine-info packet carries the same
+  // count in bytes (ib_pack_in_dw * 4, no signature), and the checksum sums
+  // those dwords.
   size_t packDw = w->lenDw - (mark->headerStartDw + 4u);
-  size_t totalBytes = (w->lenDw - mark->headerStartDw) * 4u;
   w->buf[mark->packSizeSlotDw] = (uint32_t)packDw;
-  w->buf[mark->payloadBytesSlotDw] = (uint32_t)totalBytes;
+  w->buf[mark->payloadBytesSlotDw] = (uint32_t)(packDw * 4u);
   uint32_t csum = vcn_uq_compute_checksum(&w->buf[mark->headerStartDw + 4u],
                                           packDw);
   w->buf[mark->checksumSlotDw] = csum;
@@ -155,19 +156,22 @@ static bool build_session_op_ib(VcnIbWriter* w, uint32_t sessionHandle,
   if (unifiedQueue) {
     if (!vcn_uq_begin(w, VCN_ENGINE_TYPE_ENCODE, &mark)) return false;
   }
-  size_t payloadStart = w->lenDw;
   if (!vcn_enc_emit_session_info(w, sessionHandle, sessionCtxAddr))
     return false;
+  // The task's size counts the task-info packet and the ops after it, not
+  // the session info: 0x1C for one op, as in amdgpu_vcn_enc_get_create_msg.
+  size_t taskStart = w->lenDw;
   size_t taskInfoBytesSlot = w->lenDw + 2u;
   if (!vcn_enc_emit_task_info(w, 0u, 0u, 0u)) return false;
   if (!vcn_enc_emit_op(w, opCode)) return false;
-  w->buf[taskInfoBytesSlot] = (uint32_t)((w->lenDw - payloadStart) * 4u);
+  w->buf[taskInfoBytesSlot] = (uint32_t)((w->lenDw - taskStart) * 4u);
 
   if (unifiedQueue) {
-    if (!vcn_ib_pad_align(w, 16u, VCN_ENC_CMD_NO_OP)) return false;
     if (!vcn_uq_end(w, &mark, NULL)) return false;
   }
-  return true;
+  // Zeros up to 16 dwords after the packets, outside every size above: the
+  // firmware would read zeros inside them as packets of size 0.
+  return vcn_ib_pad_align(w, 16u, VCN_ENC_CMD_NO_OP);
 }
 
 bool vcn_enc_build_create_ib(VcnIbWriter* w, uint32_t sessionHandle,
@@ -183,15 +187,15 @@ bool vcn_enc_build_destroy_ib(VcnIbWriter* w, uint32_t sessionHandle,
 }
 
 uint32_t vcn_jpeg_make_packetj_hdr(uint32_t regOffset, uint32_t type,
-                                   uint32_t cond, uint32_t count) {
-  // Linux amdgpu PACKETJ(reg, r, cond, type):
+                                   uint32_t cond, uint32_t r) {
+  // Linux amdgpu PACKETJ(reg, r, cond, type) (soc15d.h):
   //   bits [17:0]  = regOffset
-  //   bits [19:18] = r (0)
-  //   bits [23:20] = cond
-  //   bits [27:24] = type
-  //   bits [31:28] = count (for NOP / burst)
-  return (regOffset & 0x3FFFFu) | ((cond & 0xFu) << 20) |
-         ((type & 0xFu) << 24) | ((count & 0xFu) << 28);
+  //   bits [23:18] = r
+  //   bits [27:24] = cond
+  //   bits [31:28] = type
+  // so the NOP, PACKETJ(0, 0, 0, PACKETJ_TYPE6), is 0x60000000.
+  return (regOffset & 0x3FFFFu) | ((r & 0x3Fu) << 18) | ((cond & 0xFu) << 24) |
+         ((type & 0xFu) << 28);
 }
 
 bool vcn_jpeg_emit_reg_write(VcnIbWriter* w, uint32_t regOffset,
@@ -202,10 +206,12 @@ bool vcn_jpeg_emit_reg_write(VcnIbWriter* w, uint32_t regOffset,
 }
 
 bool vcn_jpeg_emit_nop(VcnIbWriter* w, uint32_t countDw) {
-  if (countDw == 0) return true;
+  // A NOP is a pair, header and a zero dword, as Linux pads JPEG rings
+  // (jpeg_v2_0_dec_ring_nop): an odd count cannot be filled.
+  if (countDw & 1u) return false;
   uint32_t hdr = vcn_jpeg_make_packetj_hdr(0u, VCN_JPEG_PACKETJ_TYPE6, 0u, 0u);
-  for (uint32_t i = 0; i < countDw; i++) {
-    if (!vcn_ib_put(w, hdr)) return false;
+  for (uint32_t i = 0; i < countDw; i += 2) {
+    if (!vcn_ib_put(w, hdr) || !vcn_ib_put(w, 0u)) return false;
   }
   return true;
 }

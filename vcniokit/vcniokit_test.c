@@ -119,22 +119,28 @@ static void test_ib_builders_and_checksum(void) {
   assert(storage[0] == 0x10u);
   assert(storage[1] == VCN_IB_TYPE_SIGNATURE);
   uint32_t packDw = storage[3];
-  assert(packDw == w.lenDw - 4u);
   assert(storage[2] == vcn_uq_compute_checksum(&storage[4], packDw));
   assert(storage[4] == 0x10u);
   assert(storage[5] == VCN_IB_TYPE_ENGINE_INFO);
   assert(storage[6] == VCN_ENGINE_TYPE_ENCODE);
-  assert(storage[7] == w.lenDw * 4u);
+  // Engine info carries ib_pack_in_dw in bytes, without the signature.
+  assert(storage[7] == packDw * 4u);
+  // As Linux builds it: 4 + 6 + 5 + 2 = 0x11 dwords after the signature,
+  // zeros after them up to 16-dword alignment, outside the counted size.
+  assert(packDw == 0x11u);
+  assert(w.lenDw == 32u);
+  for (size_t i = 4u + packDw; i < w.lenDw; i++) assert(storage[i] == 0u);
   // Session info packet right after 8-dword unified header.
   assert(storage[8] == 0x18u);
   assert(storage[9] == VCN_ENC_IB_PARAM_SESSION_INFO);
   assert(storage[10] == 0xABCD0001u);
   assert(storage[11] == 0x00000010u);
   assert(storage[12] == 0x20000000u);
-  // Task info total bytes = (6 + 5 + 2) * 4 = 52 bytes.
+  // Task info total bytes = (5 + 2) * 4 = 0x1C: the task and its op, not
+  // the session info (amdgpu_vcn_enc_get_create_msg).
   assert(storage[14] == 0x14u);
   assert(storage[15] == VCN_ENC_IB_PARAM_TASK_INFO);
-  assert(storage[16] == 52u);
+  assert(storage[16] == 0x1Cu);
   assert(storage[19] == 0x08u);
   assert(storage[20] == VCN_ENC_IB_OP_INITIALIZE);
 
@@ -245,9 +251,16 @@ static void test_watchdog_and_jpeg_probe(void) {
   assert(vcn_jpeg_emit_reg_write(&w, VCN_JPEG_REG_PITCH_INTERNAL, 2048u));
   assert(vcn_jpeg_emit_nop(&w, 2u));
   assert(w.lenDw == 4u);
-  assert((jbuf[0] & 0x3FFFFu) == VCN_JPEG_REG_PITCH_INTERNAL);
+  // Type 0, condition 0: the register offset alone.
+  assert(jbuf[0] == VCN_JPEG_REG_PITCH_INTERNAL);
   assert(jbuf[1] == 2048u);
-  assert(((jbuf[2] >> 24) & 0xFu) == VCN_JPEG_PACKETJ_TYPE6);
+  // Linux soc15d.h: PACKETJ(0, 0, 0, PACKETJ_TYPE6) == 0x60000000, padded in
+  // (NOP, 0) pairs.
+  assert(jbuf[2] == 0x60000000u);
+  assert(jbuf[3] == 0u);
+  assert(vcn_jpeg_make_packetj_hdr(0x1234u, VCN_JPEG_PACKETJ_TYPE3, 3u, 0u) ==
+         0x33001234u);
+  assert(!vcn_jpeg_emit_nop(&w, 3u));
 
   // 3. Userspace JPEG channel probe (default selectors -> kext fallback).
   MockIOKit m;
