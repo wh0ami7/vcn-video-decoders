@@ -1,5 +1,6 @@
 // Unit tests for vcnmetal (NV12/P010 -> BGRA, portrait stride unpadding,
-// AV1 film grain determinism & restricted-range clipping).
+// luma hash noise determinism & restricted-range clipping; the noise is not
+// AV1 film grain).
 
 #include "vcnmetal.h"
 
@@ -120,13 +121,13 @@ static void test_portrait_stride_unpad(VcnMetalContext* ctx) {
   CVPixelBufferRelease(dst);
 }
 
-static void test_av1_film_grain(VcnMetalContext* ctx) {
+static void test_hash_noise(VcnMetalContext* ctx) {
   CVPixelBufferRef src = make_pb(64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 64);
   CVPixelBufferRef outA = make_pb(64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 64);
   CVPixelBufferRef outB = make_pb(64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, 64);
   fill_nv12(src, 128, 128, 128);
 
-  VcnMetalFilmGrainParams fg;
+  VcnMetalNoiseParams fg;
   memset(&fg, 0, sizeof(fg));
   fg.grainSeed = 0x1234u;
   fg.numYPoints = 2;
@@ -137,8 +138,8 @@ static void test_av1_film_grain(VcnMetalContext* ctx) {
   fg.scalingShift = 8;
   fg.clipToRestrictedRange = true;
 
-  assert(vcnmetal_apply_film_grain_nv12(ctx, src, outA, &fg) == VCNMETAL_OK);
-  assert(vcnmetal_apply_film_grain_nv12(ctx, src, outB, &fg) == VCNMETAL_OK);
+  assert(vcnmetal_apply_hash_noise_nv12(ctx, src, outA, &fg) == VCNMETAL_OK);
+  assert(vcnmetal_apply_hash_noise_nv12(ctx, src, outB, &fg) == VCNMETAL_OK);
 
   CVPixelBufferLockBaseAddress(outA, kCVPixelBufferLock_ReadOnly);
   CVPixelBufferLockBaseAddress(outB, kCVPixelBufferLock_ReadOnly);
@@ -171,7 +172,7 @@ int main(void) {
          vcnmetal_is_metal_active(ctx) ? "yes" : "no");
   test_nv12_and_p010_to_bgra(ctx);
   test_portrait_stride_unpad(ctx);
-  test_av1_film_grain(ctx);
+  test_hash_noise(ctx);
   vcnmetal_destroy(ctx);
   printf("PASS vcnmetal_test\n");
   return 0;

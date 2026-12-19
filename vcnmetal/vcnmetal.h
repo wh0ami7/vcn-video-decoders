@@ -6,8 +6,11 @@
 //    (BT.601 / BT.709 / BT.2020, studio & full range)
 //  - Zero-copy plane stride unpadding (e.g. portrait AV1 widened pitch into
 //    arbitrary client-aligned NV12 / P010 CVPixelBuffers)
-//  - Cleanroom AV1 section 7.20 film-grain noise synthesis (piecewise-linear
-//    luma scaling + deterministic seed PRNG + range clipping)
+//  - A luma noise effect: hash noise scaled by a piecewise-linear table, with
+//    range clipping. It is NOT AV1 film grain synthesis (no Gaussian
+//    sequence, no auto-regressive filter, no 32x32 blocks, no chroma grain)
+//    and must not be used to render an AV1 stream's grain: the decoders hand
+//    the grain parameters to the VCN, which applies them.
 //  - Automatic CPU fallback when CVPixelBuffer is not IOSurface-backed or
 //    no Metal device is available (e.g. headless CI / unit tests)
 
@@ -44,7 +47,7 @@ typedef struct {
   uint8_t pointYScaling[14];
   uint8_t scalingShift;  // 8..11 (grain_scaling_minus_8 + 8)
   bool clipToRestrictedRange;
-} VcnMetalFilmGrainParams;
+} VcnMetalNoiseParams;
 
 typedef struct VcnMetalContext VcnMetalContext;
 
@@ -68,10 +71,11 @@ VcnMetalStatus vcnmetal_unpad_biplanar(VcnMetalContext* ctx,
                                        CVPixelBufferRef srcPb,
                                        CVPixelBufferRef dstPb);
 
-// Applies cleanroom AV1 film-grain synthesis to an 8-bit NV12 frame.
-VcnMetalStatus vcnmetal_apply_film_grain_nv12(
-    VcnMetalContext* ctx, CVPixelBufferRef srcPb, CVPixelBufferRef dstPb,
-    const VcnMetalFilmGrainParams* fg);
+// Adds the luma hash noise above to an 8-bit NV12 frame (not AV1 film grain).
+VcnMetalStatus vcnmetal_apply_hash_noise_nv12(VcnMetalContext* ctx,
+                                              CVPixelBufferRef srcPb,
+                                              CVPixelBufferRef dstPb,
+                                              const VcnMetalNoiseParams* fg);
 
 #ifdef __cplusplus
 }

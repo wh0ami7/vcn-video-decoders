@@ -65,7 +65,7 @@ static NSString* const kVcnMetalShaders =
     @"  float u = float(h & 0xFFFFu) / 32767.5f - 1.0f;\n"
     @"  return u;\n"
     @"}\n"
-    @"kernel void vcn_film_grain_y(\n"
+    @"kernel void vcn_hash_noise_y(\n"
     @"    texture2d<float, access::read> srcY [[texture(0)]],\n"
     @"    texture2d<float, access::write> dstY [[texture(1)]],\n"
     @"    constant GrainParams& gp [[buffer(0)]],\n"
@@ -87,7 +87,7 @@ struct VcnMetalContext {
   id<MTLCommandQueue> queue;
   id<MTLComputePipelineState> psoYuvToBgra;
   id<MTLComputePipelineState> psoCopyPlane;
-  id<MTLComputePipelineState> psoFilmGrainY;
+  id<MTLComputePipelineState> psoHashNoiseY;
   char deviceName[128];
   bool metalActive;
 };
@@ -102,7 +102,7 @@ static bool is_p010(OSType pf) {
          pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
 }
 
-static void build_scaling_lut(const VcnMetalFilmGrainParams* fg,
+static void build_scaling_lut(const VcnMetalNoiseParams* fg,
                               uint8_t lut[256]) {
   memset(lut, 0, 256);
   if (!fg || fg->numYPoints == 0) return;
@@ -147,7 +147,7 @@ VcnMetalStatus vcnmetal_create(bool preferMetal, VcnMetalContext** outCtx) {
         if (lib) {
           id<MTLFunction> fYuv = [lib newFunctionWithName:@"vcn_yuv_to_bgra"];
           id<MTLFunction> fCopy = [lib newFunctionWithName:@"vcn_copy_plane"];
-          id<MTLFunction> fGrain = [lib newFunctionWithName:@"vcn_film_grain_y"];
+          id<MTLFunction> fGrain = [lib newFunctionWithName:@"vcn_hash_noise_y"];
           id<MTLComputePipelineState> pYuv =
               fYuv ? [dev newComputePipelineStateWithFunction:fYuv error:&err]
                    : nil;
@@ -164,7 +164,7 @@ VcnMetalStatus vcnmetal_create(bool preferMetal, VcnMetalContext** outCtx) {
             ctx->queue = q;
             ctx->psoYuvToBgra = pYuv;
             ctx->psoCopyPlane = pCopy;
-            ctx->psoFilmGrainY = pGrain;
+            ctx->psoHashNoiseY = pGrain;
             ctx->metalActive = true;
             const char* n = [[dev name] UTF8String];
             snprintf(ctx->deviceName, sizeof(ctx->deviceName), "%s",
@@ -188,7 +188,7 @@ VcnMetalStatus vcnmetal_create(bool preferMetal, VcnMetalContext** outCtx) {
 void vcnmetal_destroy(VcnMetalContext* ctx) {
   if (!ctx) return;
   @autoreleasepool {
-    [ctx->psoFilmGrainY release];
+    [ctx->psoHashNoiseY release];
     [ctx->psoCopyPlane release];
     [ctx->psoYuvToBgra release];
     [ctx->queue release];
@@ -481,9 +481,9 @@ static float cpu_grain_noise(uint32_t x, uint32_t y, uint32_t seed) {
   return (float)(h & 0xFFFFu) / 32767.5f - 1.0f;
 }
 
-VcnMetalStatus vcnmetal_apply_film_grain_nv12(
+VcnMetalStatus vcnmetal_apply_hash_noise_nv12(
     VcnMetalContext* ctx, CVPixelBufferRef srcPb, CVPixelBufferRef dstPb,
-    const VcnMetalFilmGrainParams* fg) {
+    const VcnMetalNoiseParams* fg) {
   if (!ctx || !srcPb || !dstPb || !fg) return VCNMETAL_ERR_INVALID_ARG;
   if (!is_nv12(CVPixelBufferGetPixelFormatType(srcPb)) ||
       !is_nv12(CVPixelBufferGetPixelFormatType(dstPb))) {
@@ -541,7 +541,7 @@ VcnMetalStatus vcnmetal_apply_film_grain_nv12(
         [enc setTexture:dY atIndex:1];
         [enc setBytes:&gp length:sizeof(gp) atIndex:0];
         [enc setBytes:lut length:sizeof(lut) atIndex:1];
-        dispatch_2d(enc, ctx->psoFilmGrainY, w, h);
+        dispatch_2d(enc, ctx->psoHashNoiseY, w, h);
         [enc setTexture:sUV atIndex:0];
         [enc setTexture:dUV atIndex:1];
         dispatch_2d(enc, ctx->psoCopyPlane, cw, ch);
