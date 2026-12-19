@@ -120,6 +120,9 @@ typedef struct {
   bool vtPoolCompatible;
   bool realTime;
   uint32_t minPoolBuffers;
+  // kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata set to
+  // false: no HDR10+ on the pictures. Under meta.
+  bool noPerFrameHDR;
   VcnAV1* vcn;
   int32_t width, height;
   bool tenBit;
@@ -390,6 +393,15 @@ static OSStatus base_copy_property(CMBaseObjectRef obj, CFStringRef key,
     *(CFTypeRef*)out = CFNumberCreate(alloc, kCFNumberSInt32Type, &cnt);
     return *(CFTypeRef*)out ? noErr : kVTAllocationFailedErr;
   }
+  if (CFEqual(
+          key,
+          kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata)) {
+    pthread_mutex_lock(&s->meta);
+    bool off = s->noPerFrameHDR;
+    pthread_mutex_unlock(&s->meta);
+    *(CFTypeRef*)out = CFRetain(off ? kCFBooleanFalse : kCFBooleanTrue);
+    return noErr;
+  }
   return kVTPropertyNotSupportedErr;
 }
 
@@ -417,6 +429,17 @@ static OSStatus base_set_property(CMBaseObjectRef obj, CFStringRef key,
     }
     pthread_mutex_lock(&s->meta);
     s->minPoolBuffers = (uint32_t)cnt;
+    pthread_mutex_unlock(&s->meta);
+    return noErr;
+  }
+  // Default true, as VideoToolbox documents it.
+  if (CFEqual(
+          key,
+          kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata)) {
+    if (!value || CFGetTypeID(value) != CFBooleanGetTypeID())
+      return kVTParameterErr;
+    pthread_mutex_lock(&s->meta);
+    s->noPerFrameHDR = !CFBooleanGetValue((CFBooleanRef)value);
     pthread_mutex_unlock(&s->meta);
     return noErr;
   }
@@ -713,6 +736,9 @@ static void decode_and_emit(State* s, VTVideoDecoderFrame frame,
     // The sequence header first: it is the stream's own word, the
     // container only repeats it, when it says anything.
     vt_color_merge(&c, &c, &s->fmtColor);
+    pthread_mutex_lock(&s->meta);
+    if (s->noPerFrameHDR) c.has_hdr10plus = false;
+    pthread_mutex_unlock(&s->meta);
     vt_color_attach(out, &c);
   }
   double decode = now_ms() - started;
@@ -801,7 +827,7 @@ static OSStatus dec_copy_supported_properties(VTVideoDecoderRef dec,
                                               CFDictionaryRef* out) {
   (void)dec;
   if (!out) return kVTParameterErr;
-  *out = vcn_copy_decoder_supported_properties();
+  *out = vcn_copy_decoder_supported_properties(true);
   return *out ? noErr : kVTAllocationFailedErr;
 }
 

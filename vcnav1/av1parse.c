@@ -1429,12 +1429,21 @@ static void metadata_obu(AV1Parser* p, const uint8_t* d, size_t n) {
     // followed by provider code (2B), oriented code (2B), app_id (1B), ...
     // SMPTE ST 2094-40 (HDR10+): country=0xB5, provider=0x003C,
     // oriented=0x0001, app_id=0x04.
-    if (n >= 7 && n <= AV1_MAX_HDR10PLUS_BYTES && d[0] == 0xB5 &&
+    //
+    // The payload runs to the end of the OBU less its trailing bits (5.3.4):
+    // a one bit, then zeros up to the end. A T.35 payload is whole bytes, so
+    // they are a 0x80 byte and any zero bytes after it. An OBU written without
+    // trailing bits keeps every byte.
+    size_t len = n;
+    while (len > 0 && d[len - 1] == 0) len--;
+    len = len > 0 && d[len - 1] == 0x80 ? len - 1 : n;
+    if (len >= 7 && len <= AV1_MAX_HDR10PLUS_BYTES && d[0] == 0xB5 &&
         d[1] == 0x00 && d[2] == 0x3C && d[3] == 0x00 && d[4] == 0x01 &&
         d[5] == 0x04) {
-      memcpy(m->hdr10plus, d, n);
-      m->hdr10plus_len = n;
+      memcpy(m->hdr10plus, d, len);
+      m->hdr10plus_len = len;
       m->has_hdr10plus = true;
+      m->hdr10plus_shown = false;
     }
   }
 }
@@ -1557,6 +1566,7 @@ static int parse_obus(AV1Parser* p, const uint8_t* data, size_t size,
         }
         if (p->fh.show_existing_frame) {
           p->have_frame_header = false;
+          p->hdr.hdr10plus_shown = true;
           if (!cb) return -1;
           int r = cb(ctx, p, AV1_PARSE_SHOW_EXISTING);
           if (r) return r;
@@ -1575,6 +1585,7 @@ static int parse_obus(AV1Parser* p, const uint8_t* data, size_t size,
           if (tile_group(p, payload + hb, obu_size - hb, &last)) return -1;
           if (last) {
             p->have_frame_header = false;
+            if (p->fh.show_frame) p->hdr.hdr10plus_shown = true;
             if (!cb) return -1;
             int r = cb(ctx, p, AV1_PARSE_FRAME_READY);
             if (r) return r;
@@ -1588,6 +1599,7 @@ static int parse_obus(AV1Parser* p, const uint8_t* data, size_t size,
         if (tile_group(p, payload, obu_size, &last)) return -1;
         if (last) {
           p->have_frame_header = false;
+          if (p->fh.show_frame) p->hdr.hdr10plus_shown = true;
           if (!cb) return -1;
           int r = cb(ctx, p, AV1_PARSE_FRAME_READY);
           if (r) return r;
@@ -1608,6 +1620,13 @@ int av1_parse_temporal_unit(AV1Parser* p, const uint8_t* data, size_t size,
                             AV1FrameCallback cb, void* ctx) {
   if (!p || (!data && size)) return -1;
   p->missing_ref = false;
+  // HDR10+ is per frame: once a frame has been shown with it, a later
+  // temporal unit without its own has none.
+  if (p->hdr.hdr10plus_shown) {
+    p->hdr.has_hdr10plus = false;
+    p->hdr.hdr10plus_len = 0;
+    p->hdr.hdr10plus_shown = false;
+  }
   int r = parse_obus(p, data, size, cb, ctx);
   if (r) {
     // Never let a later tile group complete a frame whose header or tiles

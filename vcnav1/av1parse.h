@@ -144,13 +144,17 @@ typedef struct {
 
 typedef struct {
   bool has_cll, has_mdcv, has_hdr10plus;
+  // A frame was shown since the HDR10+ payload came: the next temporal unit
+  // drops it unless it brings its own.
+  bool hdr10plus_shown;
   uint16_t max_cll, max_fall;  // cd/m2
   // 0.16 fixed point CIE 1931 x and y, in the order red, green, blue
   uint16_t primary_x[3], primary_y[3], white_x, white_y;
   uint32_t luminance_max;  // 24.8 fixed point cd/m2
   uint32_t luminance_min;  // 18.14 fixed point cd/m2
   // Per-frame SMPTE ST 2094-40 (HDR10+) ITU-T T.35 payload (country 0xB5,
-  // provider 0x003C, oriented 0x0001, app_id 0x04, ...).
+  // provider 0x003C, oriented 0x0001, app_id 0x04, ...), without the OBU's
+  // trailing bits. It holds for the frame shown in its temporal unit only.
   uint8_t hdr10plus[AV1_MAX_HDR10PLUS_BYTES];
   size_t hdr10plus_len;
 } AV1HdrMetadata;
@@ -170,7 +174,8 @@ typedef struct {
   // The last HDR_CLL and HDR_MDCV metadata OBU of the stream (configOBUs
   // included). Each stays until another one of its type replaces it: encoders
   // send them with the key frames, and they hold for the whole sequence. A
-  // metadata OBU that is cut short is ignored and changes nothing.
+  // metadata OBU that is cut short is ignored and changes nothing. HDR10+
+  // is the exception: it lasts until a frame has been shown with it.
   AV1HdrMetadata hdr;
   // Set when a header names an empty reference slot (show_existing,
   // frame_size_with_refs, or primary_ref). Cleared at the start of each

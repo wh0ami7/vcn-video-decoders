@@ -8,19 +8,25 @@
 //      green, blue, red; 0.00002 and 0.0001 cd/m2 units);
 //   3. AV1: a metadata OBU cut short, one of another type and one with a
 //      broken type field change nothing and are not errors; a later one
-//      replaces the earlier one;
+//      replaces the earlier one; an HDR10+ (ITU-T T.35) OBU gives its payload
+//      without the OBU's trailing bits, and it holds for the frame shown in
+//      its temporal unit only (a real stream, file.ivf);
 //   4. VP9: a profile 2 key frame header gives color_space BT.2020 and
 //      video range; a refused header leaves them as they were; color_space
 //      names primaries and matrix, never the transfer; vpcC version 1 gives
 //      its three code points, version 0 none;
 //   5. the format description's colour extensions are read back into code
 //      points, and the attachments set on a real pixel buffer are the names
-//      and bytes asked for, and are taken off again.
+//      and bytes asked for, HDR10+ under CoreVideo's own key, and are taken
+//      off again.
 //
-// usage: colortest   (exit status 0 = pass)
+// usage: colortest file.ivf   (a single-tile AV1 stream whose first two
+//                              temporal units each show a frame;
+//                              exit status 0 = pass)
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "av1parse.h"
@@ -136,23 +142,53 @@ static void test_av1(void) {
              m[20] == 0x9c && m[23] == 0xff);   // min fits: 0x9c3fffff
   av1_parser_free(&p);
 
-  // Valid SMPTE ST 2094-40 (HDR10+) ITU-T T.35 OBU parses and round-trips.
-  av1_parser_init(&p);
-  static const uint8_t kHdr10PlusObu[] = {
-      4,                      // METADATA_TYPE_ITUT_T35
-      0xB5, 0x00, 0x3C,       // USA / Samsung HDR10+ LLC
-      0x00, 0x01, 0x04, 0x01, // oriented=1, app_id=4, app_ver=1
-      0x40, 0x00, 0x01, 0x02  // dynamic tone-mapping payload bytes
+  // SMPTE ST 2094-40 (HDR10+) ITU-T T.35 OBUs: the payload without the
+  // OBU's trailing bits (a 0x80 byte, then zero bytes), as AV1 5.3.4 and
+  // dav1d read it.
+  static const uint8_t kHp[] = {
+      0xB5, 0x00, 0x3C,        // USA / Samsung HDR10+ LLC
+      0x00, 0x01, 0x04, 0x01,  // oriented=1, app_id=4, app_ver=1
+      0x40, 0x00, 0x01, 0x02   // dynamic tone-mapping payload bytes
   };
-  n = obu_append(tu, 0, 5, kHdr10PlusObu, sizeof(kHdr10PlusObu));
-  uint8_t hpOut[64] = {0};
-  size_t hpLen = 0;
-  expect("AV1: ITU-T T.35 HDR10+ (ST 2094-40) metadata parses",
-         !av1_parse_temporal_unit(&p, tu, n, no_frames, NULL) &&
-             av1_hdr_hdr10plus(&p.hdr, hpOut, sizeof(hpOut), &hpLen) &&
-             hpLen == sizeof(kHdr10PlusObu) - 1 &&
-             !memcmp(hpOut, kHdr10PlusObu + 1, hpLen));
-  av1_parser_free(&p);
+  static const struct {
+    const char* what;
+    uint8_t tail[3];
+    size_t tailLen;
+    size_t want;  // payload bytes kept
+  } kTails[] = {
+      {"AV1: HDR10+ with trailing bits gives the 11-byte payload, no 0x80",
+       {0x80},
+       1,
+       sizeof(kHp)},
+      {"AV1: ... with trailing zero bytes after the 0x80 too",
+       {0x80, 0, 0},
+       3,
+       sizeof(kHp)},
+      {"AV1: ... an OBU written without trailing bits keeps every byte",
+       {0},
+       0,
+       sizeof(kHp)},
+      {"AV1: ... a payload that ends in 0x80 keeps it, only the trailing "
+       "byte goes",
+       {0x80, 0x80},
+       2,
+       sizeof(kHp) + 1},
+  };
+  for (size_t i = 0; i < sizeof(kTails) / sizeof(kTails[0]); i++) {
+    av1_parser_init(&p);
+    uint8_t obu[64] = {4};  // METADATA_TYPE_ITUT_T35
+    memcpy(obu + 1, kHp, sizeof(kHp));
+    memcpy(obu + 1 + sizeof(kHp), kTails[i].tail, kTails[i].tailLen);
+    n = obu_append(tu, 0, 5, obu, 1 + sizeof(kHp) + kTails[i].tailLen);
+    uint8_t hpOut[64] = {0};
+    size_t hpLen = 0;
+    expect(kTails[i].what,
+           !av1_parse_temporal_unit(&p, tu, n, no_frames, NULL) &&
+               av1_hdr_hdr10plus(&p.hdr, hpOut, sizeof(hpOut), &hpLen) &&
+               hpLen == kTails[i].want && !memcmp(hpOut, kHp, sizeof(kHp)) &&
+               (hpLen == sizeof(kHp) || hpOut[sizeof(kHp)] == 0x80));
+    av1_parser_free(&p);
+  }
 
   // A 12-bit profile 2 header reads as 12 bits (vcnav1.c refuses it).
   av1_parser_init(&p);
@@ -161,6 +197,114 @@ static void test_av1(void) {
          !av1_parse_temporal_unit(&p, tu, n, no_frames, NULL) &&
              p.seq.BitDepth == 12 && p.seq.seq_profile == 2);
   av1_parser_free(&p);
+}
+
+// HDR10+ across the temporal units of a real stream: it holds for the frame
+// shown with it and not for the frames after.
+// The first max frames of an IVF file, one after another in the buffer
+// returned (free it), their sizes in sizes; *n is how many were read.
+static uint8_t* ivf_frames(const char* path, size_t* sizes, int max, int* n) {
+  *n = 0;
+  FILE* f = fopen(path, "rb");
+  if (!f) return NULL;
+  uint8_t h[32];
+  uint8_t* out = NULL;
+  size_t used = 0;
+  if (fread(h, 1, 32, f) == 32 && !memcmp(h, "DKIF", 4) &&
+      !fseek(f, h[6] | h[7] << 8, SEEK_SET)) {
+    uint8_t fh[12];
+    while (*n < max && fread(fh, 1, 12, f) == 12) {
+      size_t sz = fh[0] | (size_t)fh[1] << 8 | (size_t)fh[2] << 16 |
+                  (size_t)fh[3] << 24;
+      uint8_t* grown = sz <= (1 << 20) ? realloc(out, used + sz) : NULL;
+      if (!grown) break;
+      out = grown;
+      if (fread(out + used, 1, sz, f) != sz) break;
+      used += sz;
+      sizes[(*n)++] = sz;
+    }
+  }
+  fclose(f);
+  return out;
+}
+static int shown_frames;
+static int count_shown(void* ctx, AV1Parser* p, AV1ParseResult kind) {
+  (void)ctx;
+  if (kind == AV1_PARSE_SHOW_EXISTING || p->fh.show_frame) shown_frames++;
+  av1_reference_update(p, 0);
+  return 0;
+}
+// tu with an HDR10+ OBU (payload last byte `tag`, trailing bits) put after its
+// temporal delimiter; returns the new length.
+static size_t with_hdr10plus(uint8_t* out, const uint8_t* tu, size_t n,
+                             uint8_t tag) {
+  const uint8_t obu[] = {4,    0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04,
+                         0x01, 0x40, 0x00, 0x01, tag,  0x80};
+  size_t td = n >= 2 && tu[0] == 0x12 && tu[1] == 0 ? 2 : 0;
+  memcpy(out, tu, td);
+  size_t len = obu_append(out, td, 5, obu, sizeof(obu));
+  memcpy(out + len, tu + td, n - td);
+  return len + n - td;
+}
+static bool hdr10plus_is(const AV1Parser* p, int tag) {
+  uint8_t b[64];
+  size_t len = 0;
+  bool has = av1_hdr_hdr10plus(&p->hdr, b, sizeof(b), &len);
+  if (tag < 0) return !has;
+  return has && len == 11 && b[0] == 0xB5 && b[10] == tag;
+}
+static void test_av1_hdr10plus_frames(const char* path) {
+  size_t sizes[2];
+  int n = 0;
+  uint8_t* d = path ? ivf_frames(path, sizes, 2, &n) : NULL;
+  if (!d || n < 2) {
+    expect("AV1 HDR10+ across frames: the stream reads", false);
+    free(d);
+    return;
+  }
+  const uint8_t* tu0 = d;
+  const uint8_t* tu1 = d + sizes[0];
+  uint8_t buf[4096];
+  if (sizes[0] + 32 > sizeof(buf) || sizes[1] + 32 > sizeof(buf)) {
+    expect("AV1 HDR10+ across frames: the stream is small", false);
+    free(d);
+    return;
+  }
+  AV1Parser p;
+  av1_parser_init(&p);
+  shown_frames = 0;
+  size_t len = with_hdr10plus(buf, tu0, sizes[0], 0x11);
+  expect("AV1: a shown frame with HDR10+ has it",
+         !av1_parse_temporal_unit(&p, buf, len, count_shown, NULL) &&
+             shown_frames == 1 && hdr10plus_is(&p, 0x11));
+  shown_frames = 0;
+  expect("AV1: the next temporal unit, without HDR10+, has none",
+         !av1_parse_temporal_unit(&p, tu1, sizes[1], count_shown, NULL) &&
+             shown_frames == 1 && hdr10plus_is(&p, -1));
+  av1_parser_free(&p);
+
+  // A caller that splits a temporal unit (the metadata and a hidden frame in
+  // one sample, the shown frame in the next, as FFmpeg sends them): the
+  // payload waits for the frame that is shown.
+  av1_parser_init(&p);
+  shown_frames = 0;
+  av1_parse_temporal_unit(&p, tu0, sizes[0], count_shown, NULL);
+  uint8_t td[] = {0x12, 0};
+  len = with_hdr10plus(buf, td, sizeof(td), 0x22);
+  shown_frames = 0;
+  bool alone = !av1_parse_temporal_unit(&p, buf, len, count_shown, NULL) &&
+               shown_frames == 0 && hdr10plus_is(&p, 0x22);
+  bool kept =
+      !av1_parse_temporal_unit(&p, tu1 + 2, sizes[1] - 2, count_shown, NULL) &&
+      shown_frames == 1 && hdr10plus_is(&p, 0x22);
+  bool gone = !av1_parse_temporal_unit(&p, td, sizeof(td), count_shown, NULL) &&
+              hdr10plus_is(&p, -1);
+  expect(
+      "AV1: HDR10+ in a sample with no shown frame waits for the next shown "
+      "frame, then goes",
+      alone && kept && gone);
+  av1_parser_free(&p);
+  free(d);
 }
 
 // A VP9 profile 2 key frame, 64x64, 10 bits, color_space BT.2020.
@@ -291,12 +435,36 @@ static void test_attach(void) {
   c.hdr10plus_len = sizeof(kHpBytes);
   vt_color_attach(pb, &c);
   CFTypeRef amv = CVBufferCopyAttachment(pb, kVCNColorKey_AmbientViewingEnvironment, NULL);
-  CFTypeRef h10p = CVBufferCopyAttachment(pb, kVCNColorKey_HDR10PlusMetadata, NULL);
-  expect("attach: ambient viewing environment and HDR10+ dynamic metadata",
-         amv && CFDataGetLength((CFDataRef)amv) == 8 &&
-             h10p && CFDataGetLength((CFDataRef)h10p) == (CFIndex)sizeof(kHpBytes));
+  // CoreVideo's key, read back through the string it holds.
+  CFTypeRef h10p = CVBufferCopyAttachment(pb, CFSTR("HDR10PlusData"), NULL);
+  CFTypeRef old = CVBufferCopyAttachment(pb, CFSTR("HDR10PlusMetadata"), NULL);
+  expect(
+      "attach: ambient viewing environment, and HDR10+ as CoreVideo's "
+      "HDR10PlusData with its bytes",
+      vt_hdr10plus_key() &&
+          CFEqual(vt_hdr10plus_key(), CFSTR("HDR10PlusData")) && amv &&
+          CFDataGetLength((CFDataRef)amv) == 8 && h10p &&
+          CFGetTypeID(h10p) == CFDataGetTypeID() &&
+          CFDataGetLength((CFDataRef)h10p) == (CFIndex)sizeof(kHpBytes) &&
+          !memcmp(CFDataGetBytePtr((CFDataRef)h10p), kHpBytes,
+                  sizeof(kHpBytes)) &&
+          !old);
   if (amv) CFRelease(amv);
   if (h10p) CFRelease(h10p);
+  if (old) CFRelease(old);
+  // The same buffer for a picture with no HDR10+: it is taken off.
+  VcnColor noHp = c;
+  noHp.has_hdr10plus = false;
+  noHp.hdr10plus_len = 0;
+  vt_color_attach(pb, &noHp);
+  h10p = CVBufferCopyAttachment(pb, CFSTR("HDR10PlusData"), NULL);
+  amv =
+      CVBufferCopyAttachment(pb, kVCNColorKey_AmbientViewingEnvironment, NULL);
+  expect("attach: a picture without HDR10+ loses the earlier one's",
+         !h10p && amv);
+  if (h10p) CFRelease(h10p);
+  if (amv) CFRelease(amv);
+  vt_color_attach(pb, &c);
   CFTypeRef p = CVBufferCopyAttachment(pb, kCVImageBufferColorPrimariesKey,
                                        NULL),
             t = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey,
@@ -337,7 +505,7 @@ static void test_attach(void) {
                                     kCVImageBufferContentLightLevelInfoKey) &&
               !CFDictionaryGetValue(prop,
                                     kVCNColorKey_AmbientViewingEnvironment) &&
-              !CFDictionaryGetValue(prop, kVCNColorKey_HDR10PlusMetadata)));
+              !CFDictionaryGetValue(prop, CFSTR("HDR10PlusData"))));
   if (prop) CFRelease(prop);
   CVPixelBufferRelease(pb);
   CFRelease(fmt);
@@ -346,10 +514,11 @@ static void test_attach(void) {
   CFRelease(ext);
 }
 
-int main(void) {
+int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_names();
   test_av1();
+  test_av1_hdr10plus_frames(argc > 1 ? argv[1] : NULL);
   test_vp9();
   test_attach();
   printf("%s\n", failures ? "FAIL" : "PASS colortest");

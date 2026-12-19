@@ -64,7 +64,8 @@ vp9state() {
 }
 check "a refused VP9 header leaves the parser consistent" vp9state
 colors() {
-  "${B}/colortest" > "${B}/colortest.txt" ||
+  "${B}/colortest" media/av1/av1-1-b8-01-size-16x16.ivf \
+    > "${B}/colortest.txt" ||
     { cat "${B}/colortest.txt"; return 1; }
 }
 check "the pictures' colour: stream and container colour, HDR metadata, attachments" colors

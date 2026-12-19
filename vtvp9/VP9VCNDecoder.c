@@ -769,7 +769,8 @@ static OSStatus dec_copy_supported_properties(VTVideoDecoderRef dec,
                                               CFDictionaryRef* out) {
   (void)dec;
   if (!out) return kVTParameterErr;
-  *out = vcn_copy_decoder_supported_properties();
+  // VP9 streams carry no per-frame HDR metadata.
+  *out = vcn_copy_decoder_supported_properties(false);
   return *out ? noErr : kVTAllocationFailedErr;
 }
 

@@ -54,7 +54,17 @@ static int vt_ext_code(CMFormatDescriptionRef fmt, CFStringRef key,
   return c > 0 ? c : -1;  // CoreVideo gives 2 for a name it does not know
 }
 #define kVCNColorKey_AmbientViewingEnvironment CFSTR("AmbientViewingEnvironment")
-#define kVCNColorKey_HDR10PlusMetadata CFSTR("HDR10PlusMetadata")
+
+// CoreVideo's key for a picture's HDR10+ (SMPTE ST 2094-40) payload,
+// "HDR10PlusData" on macOS 26.7. CoreVideo exports it and the SDK's
+// CoreVideo.tbd lists it, but no header declares it. Weak: on a macOS without
+// it nothing reads HDR10+ from a pixel buffer, and none is attached.
+extern const CFStringRef kCVImageBufferHDR10PlusDataKey
+    __attribute__((weak_import));
+static CFStringRef vt_hdr10plus_key(void) {
+  return &kCVImageBufferHDR10PlusDataKey ? kCVImageBufferHDR10PlusDataKey
+                                         : NULL;
+}
 
 static bool vt_ext_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
                          uint8_t* out, CFIndex n) {
@@ -66,20 +76,10 @@ static bool vt_ext_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
   return true;
 }
 
-static bool vt_ext_var_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
-                             uint8_t* out, size_t cap, size_t* outLen) {
-  CFTypeRef v = CMFormatDescriptionGetExtension(fmt, key);
-  if (!v || CFGetTypeID(v) != CFDataGetTypeID()) return false;
-  CFIndex len = CFDataGetLength((CFDataRef)v);
-  if (len <= 0 || (size_t)len > cap) return false;
-  CFDataGetBytes((CFDataRef)v, CFRangeMake(0, len), out);
-  if (outLen) *outLen = (size_t)len;
-  return true;
-}
-
 // What the container says: the colour extensions of the format description
 // (an MP4 colr/mdcv/clli/amve box, or what the host made of a WebM Colour
-// element).
+// element). HDR10+ changes from frame to frame and has no format extension:
+// it only comes from the stream.
 static void vt_color_from_format(CMFormatDescriptionRef fmt, VcnColor* c) {
   vcn_color_clear(c);
   if (!fmt) return;
@@ -97,9 +97,6 @@ static void vt_color_from_format(CMFormatDescriptionRef fmt, VcnColor* c) {
                    c->cll, sizeof(c->cll));
   c->has_ambient = vt_ext_bytes(fmt, kVCNColorKey_AmbientViewingEnvironment,
                                 c->ambient, sizeof(c->ambient));
-  c->has_hdr10plus = vt_ext_var_bytes(fmt, kVCNColorKey_HDR10PlusMetadata,
-                                      c->hdr10plus, sizeof(c->hdr10plus),
-                                      &c->hdr10plus_len);
 }
 
 // Per value, a's when CoreVideo has a name for it, else b's.
@@ -160,10 +157,14 @@ static void vt_color_attach(CVBufferRef b, const VcnColor* c) {
                sizeof(c->cll));
   vt_set_bytes(b, kVCNColorKey_AmbientViewingEnvironment, c->has_ambient,
                c->ambient, sizeof(c->ambient));
-  vt_set_bytes(b, kVCNColorKey_HDR10PlusMetadata,
-               c->has_hdr10plus && c->hdr10plus_len > 0 &&
-                   c->hdr10plus_len <= sizeof(c->hdr10plus),
-               c->hdr10plus, (CFIndex)c->hdr10plus_len);
+  // Set or taken off for every picture: a pool buffer must not keep the
+  // HDR10+ of the frame it held before.
+  CFStringRef hp = vt_hdr10plus_key();
+  if (hp)
+    vt_set_bytes(b, hp,
+                 c->has_hdr10plus && c->hdr10plus_len > 0 &&
+                     c->hdr10plus_len <= sizeof(c->hdr10plus),
+                 c->hdr10plus, (CFIndex)c->hdr10plus_len);
 }
 
 #endif  // VCNCOMMON_VTCOLOR_H_

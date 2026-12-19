@@ -43,7 +43,11 @@
 //  16. (AV1, VP9) the picture handed back carries the colour attachments:
 //      AV1 takes the stream's values before the format description's, VP9
 //      the format description's before the stream's, each value on its own;
-//      a picture with no colour from either loses what an earlier one left.
+//      a picture with no colour from either loses what an earlier one left;
+//      (AV1) a frame's HDR10+ goes on its picture under CoreVideo's key and
+//      not on the next picture, and not at all with
+//      PropagatePerFrameHDRDisplayMetadata off, a property AV1 answers and
+//      VP9 does not offer.
 //
 // usage: plugintest   (exit status 0 = pass)
 #include <CoreFoundation/CoreFoundation.h>
@@ -627,7 +631,88 @@ static void color_tests(void) {
                    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) &&
           has_name(kCVImageBufferYCbCrMatrixKey,
                    kCVImageBufferYCbCrMatrix_ITU_R_2020));
+  // HDR10+: on the frame that has it, under CoreVideo's own key.
+  static const uint8_t hp[] = {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04,
+                               0x01, 0x40, 0x00, 0x01, 0x02};
+  CFStringRef hpKey = kCVImageBufferHDR10PlusDataKey;
+  CFDictionaryRef sup = NULL;
+  dec_copy_supported_properties(dec, &sup);
+  CFTypeRef propagate = NULL;
+  OSStatus got = base_copy_property(
+      (CMBaseObjectRef)dec,
+      kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata, NULL,
+      &propagate);
+  expect(
+      "AV1: PropagatePerFrameHDRDisplayMetadata is offered, and true until "
+      "set",
+      sup &&
+          CFDictionaryContainsKey(
+              sup,
+              kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata) &&
+          got == noErr && propagate == kCFBooleanTrue);
+  if (sup) CFRelease(sup);
+  if (propagate) CFRelease(propagate);
+  streamColor.has_hdr10plus = true;
+  memcpy(streamColor.hdr10plus, hp, sizeof(hp));
+  streamColor.hdr10plus_len = sizeof(hp);
+  decode_with(pqOnly);
+  expect("AV1: a frame's HDR10+ is on its picture as HDR10PlusData",
+         hpKey && CFEqual(hpKey, CFSTR("HDR10PlusData")) &&
+             has_bytes(hpKey, hp, sizeof(hp)) &&
+             has_bytes(CFSTR("HDR10PlusMetadata"), NULL, 0));
+  streamColor.has_hdr10plus = false;
+  streamColor.hdr10plus_len = 0;
+  decode_with(pqOnly);
+  expect("AV1: the next frame without HDR10+ has none",
+         has_bytes(hpKey, NULL, 0));
+  streamColor.has_hdr10plus = true;
+  streamColor.hdr10plus_len = sizeof(hp);
+  OSStatus set = base_set_property(
+      (CMBaseObjectRef)dec,
+      kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
+      kCFBooleanFalse);
+  got = base_copy_property(
+      (CMBaseObjectRef)dec,
+      kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata, NULL,
+      &propagate);
+  decode_with(pqOnly);
+  expect("AV1: with PropagatePerFrameHDRDisplayMetadata off, no HDR10+",
+         set == noErr && got == noErr && propagate == kCFBooleanFalse &&
+             has_bytes(hpKey, NULL, 0) &&
+             has_name(kCVImageBufferColorPrimariesKey,
+                      kCVImageBufferColorPrimaries_ITU_R_2020));
+  if (propagate) CFRelease(propagate);
+  base_set_property(
+      (CMBaseObjectRef)dec,
+      kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
+      kCFBooleanTrue);
+  decode_with(pqOnly);
+  expect("AV1: ... and with it on again, HDR10+ is back",
+         has_bytes(hpKey, hp, sizeof(hp)));
+  expect("AV1: the property takes only a boolean",
+         base_set_property(
+             (CMBaseObjectRef)dec,
+             kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
+             kCFNull) == kVTParameterErr);
+  streamColor.has_hdr10plus = false;
+  streamColor.hdr10plus_len = 0;
 #else
+  CFDictionaryRef sup = NULL;
+  dec_copy_supported_properties(dec, &sup);
+  CFTypeRef propagate = NULL;
+  expect(
+      "VP9: PropagatePerFrameHDRDisplayMetadata is neither offered nor "
+      "answered",
+      sup &&
+          !CFDictionaryContainsKey(
+              sup,
+              kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata) &&
+          base_copy_property(
+              (CMBaseObjectRef)dec,
+              kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
+              NULL, &propagate) == kVTPropertyNotSupportedErr &&
+          !propagate);
+  if (sup) CFRelease(sup);
   // color_space BT.2020 names primaries and matrix, never the transfer.
   vcn_color_clear(&streamColor);
   streamColor.primaries = streamColor.matrix = 9;

@@ -104,7 +104,10 @@ static inline CFDictionaryRef vcn_vt_prop_desc(CFStringRef type,
 }
 
 // Builds a standard CopySupportedPropertyDictionary for VCN hardware decoders.
-static inline CFDictionaryRef vcn_copy_decoder_supported_properties(void) {
+// perFrameHDR: the decoder attaches per-frame HDR metadata (HDR10+) and
+// answers kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata.
+static inline CFDictionaryRef vcn_copy_decoder_supported_properties(
+    bool perFrameHDR) {
   CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
       NULL, 0, &kCFTypeDictionaryKeyCallBacks,
       &kCFTypeDictionaryValueCallBacks);
@@ -136,8 +139,11 @@ static inline CFDictionaryRef vcn_copy_decoder_supported_properties(void) {
       dict, kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
       rwNum);
   CFDictionarySetValue(dict, kVTDecompressionPropertyKey_ThreadCount, roNum);
-  CFDictionarySetValue(dict, CFSTR("PropagatePerFrameHDRDisplayMetadata"),
-                       rwBool);
+  if (perFrameHDR) {
+    CFDictionarySetValue(
+        dict, kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
+        rwBool);
+  }
 
   CFRelease(roBool);
   CFRelease(rwBool);
