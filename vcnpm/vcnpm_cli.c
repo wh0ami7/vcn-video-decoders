@@ -4,8 +4,10 @@
 //   vcnpm probe     Discover AMD accelerator, PCI device-id, validated floor
 //   vcnpm dryrun    Build and dump the CWDDE PowerPlay request packets (no GPU)
 //
-// Live GPU subcommand (requires VCNPM_ALLOW_GPU=yes-i-know-it-can-hang):
-//   vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--force-chip]
+// Live GPU subcommands (require VCNPM_ALLOW_GPU=yes-i-know-it-can-hang):
+//   vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--max-temp C]
+//              [--force-chip]
+//   vcnpm release [--client 28|33]   Releases a floor a dead `hold` left
 
 #include "vcnpm.h"
 
@@ -23,15 +25,16 @@ static void on_signal(int sig) {
 }
 
 static void usage(void) {
-  fprintf(
-      stderr,
-      "usage:\n"
-      "  vcnpm probe\n"
-      "  vcnpm dryrun [--floor N] [--client 28|33]\n"
-      "  vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--max-temp C] [--force-chip]\n"
-      "\n"
-      "Live 'hold' requires %s=%s\n",
-      VCNPM_ALLOW_GPU_ENV, VCNPM_ALLOW_GPU_VAL);
+  fprintf(stderr,
+          "usage:\n"
+          "  vcnpm probe\n"
+          "  vcnpm dryrun [--floor N] [--client 28|33]\n"
+          "  vcnpm hold [--floor N] [--client 28|33] [--seconds N] [--max-temp "
+          "C] [--force-chip]\n"
+          "  vcnpm release [--client 28|33]\n"
+          "\n"
+          "Live 'hold' requires %s=%s\n",
+          VCNPM_ALLOW_GPU_ENV, VCNPM_ALLOW_GPU_VAL);
 }
 
 static int cmd_probe(void) {
@@ -110,8 +113,13 @@ static int cmd_dryrun(uint32_t floor, uint32_t client) {
   return 0;
 }
 
-static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
-                    int maxTempC, bool forceChip) {
+static VcnPmStatus open_iokit(void* ctx, VcnPmSession** out) {
+  (void)ctx;
+  char err[256] = {0};
+  return vcnpm_open_iokit(out, err, sizeof(err));
+}
+
+static int cmd_release(uint32_t client) {
   if (!vcnpm_is_gpu_armed()) {
     fprintf(stderr, "refused: %s\n", vcnpm_status_string(VCNPM_ERR_NOT_ARMED));
     return 2;
@@ -123,36 +131,85 @@ static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
     fprintf(stderr, "open failed: %s (%s)\n", vcnpm_status_string(st), err);
     return 1;
   }
+  st = vcnpm_release_handle(s, client, 1u, VCNPM_HOLD_HANDLE);
+  printf("hold floor released (status=%s)\n", vcnpm_status_string(st));
+  vcnpm_close(s);
+  return st == VCNPM_OK ? 0 : 1;
+}
 
+static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
+                    int maxTempC, bool forceChip) {
+  if (!vcnpm_is_gpu_armed()) {
+    fprintf(stderr, "refused: %s\n", vcnpm_status_string(VCNPM_ERR_NOT_ARMED));
+    return 2;
+  }
+  // Before anything is asked of the GPU: a process that releases the floor
+  // if this one dies holding it.
+  int notifyFd = -1;
+  int watcher =
+      vcnpm_start_release_watcher(client, open_iokit, NULL, &notifyFd);
+  if (watcher < 0) {
+    fprintf(stderr, "refused: cannot start the release watcher\n");
+    return 1;
+  }
+  char err[256] = {0};
+  VcnPmSession* s = NULL;
+  VcnPmStatus st = vcnpm_open_iokit(&s, err, sizeof(err));
+  if (st != VCNPM_OK) {
+    fprintf(stderr, "open failed: %s (%s)\n", vcnpm_status_string(st), err);
+    vcnpm_watcher_done(watcher, notifyFd);
+    return 1;
+  }
+  int rc = 1;
   uint32_t effFloor = floor ? floor : vcnpm_default_floor_for_device(vcnpm_device_id(s));
   if (!effFloor) {
     fprintf(stderr,
             "no validated default floor for PCI device 0x%04x; pass --floor\n",
             vcnpm_device_id(s));
-    vcnpm_close(s);
-    return 1;
+    goto out;
   }
+  // The thermal guard needs a real temperature: without one, no floor.
+  if (maxTempC > 0) {
+    int32_t t0 = 0;
+    st = vcnpm_query_temperature(s, 0u, &t0);
+    if (st != VCNPM_OK) {
+      fprintf(stderr,
+              "refused: the GPU temperature cannot be read (%s); "
+              "--max-temp 0 holds without the thermal guard\n",
+              vcnpm_status_string(st));
+      goto out;
+    }
+    if (t0 >= maxTempC * 1000) {
+      fprintf(stderr, "refused: GPU at %.1f C, at or over --max-temp %d\n",
+              t0 / 1000.0, maxTempC);
+      goto out;
+    }
+  }
+  // A floor a dead holder left under the same handle goes first.
+  vcnpm_release_handle(s, client, 1u, VCNPM_HOLD_HANDLE);
 
   VcnPmFloorRequest req;
   memset(&req, 0, sizeof(req));
   req.clientType = client;
   req.contextId = 1u;
+  req.contextHandle = VCNPM_HOLD_HANDLE;
   req.vclkFloor = effFloor;
   req.minMclk = VCNPM_DEFAULT_MIN_MCLK;
   req.pmFlags = 1u;
   req.allowUnvalidatedChip = forceChip;
 
   VcnPmRequestOut pmOut;
+  memset(&pmOut, 0, sizeof(pmOut));
   st = vcnpm_acquire_floor(s, &req, &pmOut);
   if (st != VCNPM_OK) {
     fprintf(stderr, "acquire failed: %s (pp-result=%u)\n",
             vcnpm_status_string(st), pmOut.result);
-    vcnpm_close(s);
-    return 1;
+    goto out;
   }
 
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
+  signal(SIGHUP, on_signal);
   printf("floor active on %s (0x%04x): floor=%u (VCLK %u MHz, DCLK %u MHz), "
          "client=%u\n",
          vcnpm_accelerator_name(s), vcnpm_device_id(s), effFloor,
@@ -164,14 +221,22 @@ static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
   vcnpm_thermal_guard_init(&guard, maxTempC > 0 ? maxTempC * 1000 : 0,
                            maxTempC > 10 ? (maxTempC - 10) * 1000 : 0, &req);
   int elapsed = 0;
+  rc = 0;
   while (!g_stop && (seconds <= 0 || elapsed < seconds)) {
     sleep(1);
     elapsed++;
     if (maxTempC > 0) {
       int32_t tMilliC = 0;
       bool wasThrottled = guard.throttled;
-      if (vcnpm_thermal_guard_step(&guard, s, &tMilliC) == VCNPM_OK &&
-          guard.throttled != wasThrottled) {
+      st = vcnpm_thermal_guard_step(&guard, s, &tMilliC);
+      if (st != VCNPM_OK) {
+        // The guard released the floor; holding on blind is not an option.
+        fprintf(stderr, "thermal-guard: %s, floor released\n",
+                vcnpm_status_string(st));
+        rc = 1;
+        break;
+      }
+      if (guard.throttled != wasThrottled) {
         printf("thermal-guard: %s at %.1f C\n",
                guard.throttled ? "RELEASED floor (over temp)"
                                : "RE-ACQUIRED floor (cooled)",
@@ -183,8 +248,11 @@ static int cmd_hold(uint32_t floor, uint32_t client, int seconds,
 
   st = vcnpm_release_floor(s);
   printf("floor released (status=%s)\n", vcnpm_status_string(st));
+  if (st != VCNPM_OK) rc = 1;
+out:
   vcnpm_close(s);
-  return st == VCNPM_OK ? 0 : 1;
+  vcnpm_watcher_done(watcher, notifyFd);
+  return rc;
 }
 
 int main(int argc, char** argv) {
@@ -220,6 +288,7 @@ int main(int argc, char** argv) {
   if (strcmp(cmd, "dryrun") == 0) return cmd_dryrun(floor, client);
   if (strcmp(cmd, "hold") == 0)
     return cmd_hold(floor, client, seconds, maxTempC, forceChip);
+  if (strcmp(cmd, "release") == 0) return cmd_release(client);
   usage();
   return 2;
 }

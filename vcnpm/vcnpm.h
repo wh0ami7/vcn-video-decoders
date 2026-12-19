@@ -234,6 +234,29 @@ VcnPmStatus vcnpm_acquire_floor(VcnPmSession* session,
                                 VcnPmRequestOut* pmOut);
 VcnPmStatus vcnpm_release_floor(VcnPmSession* session);
 
+// The kernel deactivates only a VCN context's own PowerPlay client when the
+// context stops, not one a process made up a handle for. `hold` therefore
+// uses one fixed handle, so that a floor left by a holder that died can be
+// found and released: by the watcher below, by the next `hold` before it
+// asks for its own, or by `vcnpm release`.
+#define VCNPM_HOLD_HANDLE 0x56434E50484F4C44ULL  // "VCNPHOLD"
+
+// Deactivates the client with that handle, whoever activated it.
+VcnPmStatus vcnpm_release_handle(VcnPmSession* session, uint32_t clientType,
+                                 uint32_t contextId, uint64_t contextHandle);
+
+// Starts a process that releases the floor of `clientType` under
+// VCNPM_HOLD_HANDLE (through a session of its own, from `openSession`) when
+// the caller dies without saying it released it, SIGKILL included: it waits
+// on a pipe, and the end of the pipe without a word means the holder died.
+// Returns the watcher's pid and the descriptor to tell it with, or -1.
+// vcnpm_watcher_done() tells it the floor is released and waits for it.
+// Its exit status: 0 told so, 1 released a leftover, 2 could not.
+typedef VcnPmStatus (*VcnPmOpenFn)(void* ctx, VcnPmSession** outSession);
+int vcnpm_start_release_watcher(uint32_t clientType, VcnPmOpenFn openSession,
+                                void* openCtx, int* notifyFd);
+int vcnpm_watcher_done(int watcherPid, int notifyFd);
+
 // Read-only telemetry (safe without arming).
 void vcnpm_build_temp_req(uint32_t controllerIdx, VcnPmTempIn* out);
 VcnPmStatus vcnpm_query_temperature(VcnPmSession* session,

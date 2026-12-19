@@ -4,9 +4,12 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 int vcnpm_gpu_armed = 0;
@@ -477,6 +480,74 @@ VcnPmStatus vcnpm_acquire_floor(VcnPmSession* session,
   return VCNPM_OK;
 }
 
+VcnPmStatus vcnpm_release_handle(VcnPmSession* session, uint32_t clientType,
+                                 uint32_t contextId, uint64_t contextHandle) {
+  if (!session || !contextHandle) return VCNPM_ERR_INVALID_ARG;
+  VcnPmActivateIn deactIn;
+  vcnpm_build_activate_req(clientType, contextId, contextHandle, false, 0u,
+                           &deactIn);
+  size_t outSize = 0;
+  int kr =
+      session->transport.call(session->transport.ctx, VCNPM_SEL_SEND_PM_COMMAND,
+                              &deactIn, sizeof(deactIn), NULL, &outSize);
+  if (session->active && session->activeContextHandle == contextHandle) {
+    session->active = false;
+    session->activeClientType = 0;
+    session->activeContextId = 0;
+    session->activeContextHandle = 0;
+  }
+  return kr == 0 ? VCNPM_OK : VCNPM_ERR_IOKIT;
+}
+
+int vcnpm_start_release_watcher(uint32_t clientType, VcnPmOpenFn openSession,
+                                void* openCtx, int* notifyFd) {
+  if (!openSession || !notifyFd) return -1;
+  int fds[2];
+  if (pipe(fds) != 0) return -1;
+  fflush(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    // The watcher outlives the signals that stop the holder (Ctrl-C reaches
+    // the whole process group); only the pipe tells it what happened.
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    close(fds[1]);
+    char word = 0;
+    ssize_t n;
+    do n = read(fds[0], &word, 1);
+    while (n < 0 && errno == EINTR);
+    close(fds[0]);
+    if (n == 1 && word == 'R') _exit(0);
+    VcnPmSession* s = NULL;
+    if (openSession(openCtx, &s) != VCNPM_OK || !s) _exit(2);
+    VcnPmStatus st = vcnpm_release_handle(s, clientType, 1u, VCNPM_HOLD_HANDLE);
+    vcnpm_close(s);
+    _exit(st == VCNPM_OK ? 1 : 2);
+  }
+  close(fds[0]);
+  *notifyFd = fds[1];
+  return (int)pid;
+}
+
+int vcnpm_watcher_done(int watcherPid, int notifyFd) {
+  if (notifyFd >= 0) {
+    ssize_t w = write(notifyFd, "R", 1);
+    (void)w;
+    close(notifyFd);
+  }
+  int status = 0;
+  if (watcherPid <= 0) return -1;
+  while (waitpid((pid_t)watcherPid, &status, 0) < 0)
+    if (errno != EINTR) return -1;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 VcnPmStatus vcnpm_release_floor(VcnPmSession* session) {
   if (!session) return VCNPM_ERR_INVALID_ARG;
   if (!session->active) return VCNPM_OK;
@@ -538,7 +609,11 @@ VcnPmStatus vcnpm_thermal_guard_step(VcnPmThermalGuard* g,
   if (!g || !session) return VCNPM_ERR_INVALID_ARG;
   int32_t temp = 0;
   VcnPmStatus st = vcnpm_query_temperature(session, 0u, &temp);
-  if (st != VCNPM_OK) return st;
+  if (st != VCNPM_OK) {
+    // No temperature, no guard: the floor does not stay up unguarded.
+    if (vcnpm_is_floor_active(session)) vcnpm_release_floor(session);
+    return st;
+  }
   g->lastTempMilliC = temp;
   if (outTempMilliC) *outTempMilliC = temp;
 

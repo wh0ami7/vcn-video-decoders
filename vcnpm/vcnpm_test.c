@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct {
   int callCount;
@@ -85,9 +86,20 @@ static int mock_call(void* ctx, uint32_t selector, const void* inBuf,
   return -2;
 }
 
+static MockPm g_watchMock;
 static void mock_close(void* ctx) {
   MockPm* m = (MockPm*)ctx;
   m->closed = true;
+  // The release watcher's session (in the watcher process) sent exactly one
+  // deactivate, of the hold handle; an assert here kills the watcher, which
+  // its exit status shows.
+  if (m == &g_watchMock) {
+    assert(m->actCount == 1);
+    const VcnPmActivateIn* d = &m->capturedAct[0];
+    assert(d->activate == 0 && d->clientType == VCNPM_CLIENT_VCN0);
+    assert(((uint64_t)d->contextHigh << 32 | d->contextLow) ==
+           VCNPM_HOLD_HANDLE);
+  }
 }
 
 static VcnPmSession* make_session(MockPm* m, uint32_t devId) {
@@ -286,11 +298,65 @@ static void test_temperature_and_thermal_guard(void) {
   vcnpm_gpu_armed = 0;
 }
 
+// The watcher's own session; mock_close checks what it sent.
+static VcnPmStatus open_watch_mock(void* ctx, VcnPmSession** out) {
+  (void)ctx;
+  memset(&g_watchMock, 0, sizeof(g_watchMock));
+  *out = make_session(&g_watchMock, 0x73BF);
+  return VCNPM_OK;
+}
+
+static void test_hold_handle_and_watcher(void) {
+  MockPm m;
+  memset(&m, 0, sizeof(m));
+  m.accessible = true;
+  vcnpm_gpu_armed = 1;
+  VcnPmSession* s = make_session(&m, 0x73BF);
+  VcnPmFloorRequest req;
+  memset(&req, 0, sizeof(req));
+  req.clientType = VCNPM_CLIENT_VCN0;
+  req.contextId = 1u;
+  req.contextHandle = VCNPM_HOLD_HANDLE;
+  req.vclkFloor = VCNPM_DEFAULT_FLOOR;
+  assert(vcnpm_acquire_floor(s, &req, NULL) == VCNPM_OK);
+  assert(m.capturedPm.contextHandle == VCNPM_HOLD_HANDLE);
+  // Released by handle, as another process would: the deactivate names the
+  // same client and handle, and the session knows its floor is gone.
+  int before = m.actCount;
+  assert(vcnpm_release_handle(s, VCNPM_CLIENT_VCN0, 1u, VCNPM_HOLD_HANDLE) ==
+         VCNPM_OK);
+  assert(m.actCount == before + 1);
+  const VcnPmActivateIn* d = &m.capturedAct[m.actCount - 1];
+  assert(d->activate == 0 && d->clientType == VCNPM_CLIENT_VCN0 &&
+         d->contextId == 1u);
+  assert(((uint64_t)d->contextHigh << 32 | d->contextLow) == VCNPM_HOLD_HANDLE);
+  assert(!vcnpm_is_floor_active(s));
+  assert(vcnpm_release_handle(s, VCNPM_CLIENT_VCN0, 1u, 0) ==
+         VCNPM_ERR_INVALID_ARG);
+  vcnpm_close(s);
+  vcnpm_gpu_armed = 0;
+
+  // The holder says it released: the watcher sends nothing.
+  int fd = -1;
+  int pid = vcnpm_start_release_watcher(VCNPM_CLIENT_VCN0, open_watch_mock,
+                                        NULL, &fd);
+  assert(pid > 0 && fd >= 0);
+  assert(vcnpm_watcher_done(pid, fd) == 0);
+  // The holder dies (its end of the pipe closes with no word): the watcher
+  // opens its own session and releases the hold handle.
+  pid = vcnpm_start_release_watcher(VCNPM_CLIENT_VCN0, open_watch_mock, NULL,
+                                    &fd);
+  assert(pid > 0 && fd >= 0);
+  close(fd);
+  assert(vcnpm_watcher_done(pid, -1) == 1);
+}
+
 int main(void) {
   test_chip_tables();
   test_guard_and_acquire_release();
   test_error_paths();
   test_temperature_and_thermal_guard();
+  test_hold_handle_and_watcher();
   printf("PASS vcnpm_test\n");
   return 0;
 }
