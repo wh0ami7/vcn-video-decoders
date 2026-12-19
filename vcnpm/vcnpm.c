@@ -23,6 +23,7 @@ struct VcnPmSession {
 };
 
 typedef struct {
+  io_service_t service;
   io_connect_t shared;
   io_connect_t video;
 } VcnPmIOKitCtx;
@@ -199,11 +200,34 @@ static int iokit_call(void* ctx, uint32_t selector, const void* inBuf,
   return (int)kr;
 }
 
+static int iokit_read_temp_millic(void* ctx, int32_t* outMilliC) {
+  VcnPmIOKitCtx* io = (VcnPmIOKitCtx*)ctx;
+  if (!io || !io->service || !outMilliC) return (int)kIOReturnBadArgument;
+  CFTypeRef stats = IORegistryEntryCreateCFProperty(
+      io->service, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0);
+  if (!stats) return (int)kIOReturnNotFound;
+  int rc = (int)kIOReturnNotFound;
+  if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
+    CFTypeRef val =
+        CFDictionaryGetValue((CFDictionaryRef)stats, CFSTR("Temperature(C)"));
+    if (val && CFGetTypeID(val) == CFNumberGetTypeID()) {
+      double c = 0.0;
+      if (CFNumberGetValue((CFNumberRef)val, kCFNumberDoubleType, &c)) {
+        *outMilliC = (int32_t)(c * 1000.0);
+        rc = (int)kIOReturnSuccess;
+      }
+    }
+  }
+  CFRelease(stats);
+  return rc;
+}
+
 static void iokit_close(void* ctx) {
   VcnPmIOKitCtx* io = (VcnPmIOKitCtx*)ctx;
   if (!io) return;
   if (io->video) IOServiceClose(io->video);
   if (io->shared) IOServiceClose(io->shared);
+  if (io->service) IOObjectRelease(io->service);
   free(io);
 }
 
@@ -329,14 +353,15 @@ VcnPmStatus vcnpm_open_iokit(VcnPmSession** outSession, char* errBuf,
 
   kr = IOServiceOpen(found, mach_task_self(), VCNPM_IOKIT_CONN_VIDEO,
                      &io->video);
-  IOObjectRelease(found);
   if (kr != KERN_SUCCESS) {
+    IOObjectRelease(found);
     iokit_close(io);
     if (errBuf && errLen) {
       snprintf(errBuf, errLen, "IOServiceOpen(video=3) failed: 0x%x", kr);
     }
     return VCNPM_ERR_IOKIT;
   }
+  io->service = found;  // ownership transferred to VcnPmIOKitCtx
 
   // Binding video context to shared client runs contextStart() so selector 258
   // is armed (otherwise calls fail with kIOReturnNotReady = 0xE00002D8).
@@ -354,6 +379,7 @@ VcnPmStatus vcnpm_open_iokit(VcnPmSession** outSession, char* errBuf,
   memset(&t, 0, sizeof(t));
   t.call = iokit_call;
   t.close = iokit_close;
+  t.readTempMilliC = iokit_read_temp_millic;
   t.ctx = io;
   t.pciDeviceId = pciDevId;
   snprintf(t.acceleratorName, sizeof(t.acceleratorName), "%s", accelName);
@@ -578,14 +604,21 @@ VcnPmStatus vcnpm_query_temperature(VcnPmSession* session,
   int kr = session->transport.call(session->transport.ctx,
                                    VCNPM_SEL_SEND_PM_COMMAND, &req, sizeof(req),
                                    &out, &outSize);
-  if (kr != 0) return VCNPM_ERR_IOKIT;
-  if (outSize < sizeof(out) || out.size != sizeof(out))
-    return VCNPM_ERR_REJECTED;
+  int32_t temp = 0;
+  if (kr == 0 && outSize >= sizeof(out) && out.size == sizeof(out)) {
+    temp = out.tempMilliC;
+  } else if (session->transport.readTempMilliC &&
+             session->transport.readTempMilliC(session->transport.ctx, &temp) ==
+                 0) {
+    // Fallback to IORegistry PerformanceStatistics["Temperature(C)"].
+  } else {
+    return kr != 0 ? VCNPM_ERR_IOKIT : VCNPM_ERR_REJECTED;
+  }
   // Sanity-check temperature range (-40 C .. 150 C).
-  if (out.tempMilliC < -40000 || out.tempMilliC > 150000) {
+  if (temp < -40000 || temp > 150000) {
     return VCNPM_ERR_REJECTED;
   }
-  *outMilliC = out.tempMilliC;
+  *outMilliC = temp;
   return VCNPM_OK;
 }
 

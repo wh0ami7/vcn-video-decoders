@@ -156,6 +156,8 @@ static mach_vm_address_t adrJpegCreateQueue = 0, adrJpegStartQueue = 0,
                          adrJpegStopQueue = 0, adrJpegQueryStatus = 0,
                          adrQueueSubmit = 0, adrJpegSubmit = 0;
 
+static const hwx::Build* gHwLibsBuild = nullptr;
+static const hwx::Build* gX6000Build = nullptr;
 static bool gResolved = false;       // every HWLibs function found and checked
 static bool gPowerResolved = false;  // and both of AMDRadeonX6000
 static bool gDoorRouted = false;
@@ -245,7 +247,9 @@ static void publish(const char* state) {
   };
   str("State", gStateText);
   str("Version", xStringify(MODULE_VERSION));
-  str("Build", hwx::kBuild);
+  const hwx::Build* matchedBuild =
+      gHwLibsBuild != nullptr ? gHwLibsBuild : gX6000Build;
+  str("Build", matchedBuild != nullptr ? matchedBuild->name : "none");
   num("PoolBytes", gPool != nullptr ? gP.bytes : 0);
   d->setObject("Powered", gIdle.on ? kOSBooleanTrue : kOSBooleanFalse);
   d->setObject("Stuck", gStuck ? kOSBooleanTrue : kOSBooleanFalse);
@@ -256,10 +260,11 @@ static void publish(const char* state) {
   d->release();
 }
 
-// Returns true when the Mach-O image at `address` has the LC_UUID `want`.
-static bool imageHasUuid(mach_vm_address_t address, size_t size,
-                         const uint8_t want[16]) {
-  if (address == 0 || size < sizeof(mach_header_64)) return false;
+// Reads the LC_UUID of the Mach-O image at `address` into `out`.
+static bool readImageUuid(mach_vm_address_t address, size_t size,
+                          uint8_t out[16]) {
+  if (address == 0 || size < sizeof(mach_header_64) || out == nullptr)
+    return false;
   auto mh = reinterpret_cast<const mach_header_64*>(address);
   if (mh->magic != MH_MAGIC_64 ||
       mh->sizeofcmds > size - sizeof(mach_header_64))
@@ -270,9 +275,10 @@ static bool imageHasUuid(mach_vm_address_t address, size_t size,
     auto lc = reinterpret_cast<const load_command*>(p);
     if (lc->cmdsize < sizeof(load_command) || p + lc->cmdsize > end)
       return false;
-    if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(uuid_command))
-      return memcmp(reinterpret_cast<const uuid_command*>(lc)->uuid, want,
-                    16) == 0;
+    if (lc->cmd == LC_UUID && lc->cmdsize >= sizeof(uuid_command)) {
+      memcpy(out, reinterpret_cast<const uuid_command*>(lc)->uuid, 16);
+      return true;
+    }
     p += lc->cmdsize;
   }
   return false;
@@ -872,23 +878,32 @@ static mach_vm_address_t resolve(KernelPatcher& patcher, size_t index,
 
 static void onX6000Load(KernelPatcher& patcher, size_t index,
                         mach_vm_address_t address, size_t size) {
-  if (!imageHasUuid(address, size, hwx::kX6000Uuid)) {
+  uint8_t uuid[16]{};
+  const hwx::Build* build =
+      readImageUuid(address, size, uuid) ? hwx::findByX6000Uuid(uuid) : nullptr;
+  if (build == nullptr) {
     publish("off: AMDRadeonX6000 build not validated");
     return;
   }
+  if (gHwLibsBuild != nullptr && gHwLibsBuild != build) {
+    publish("off: AMDRadeonX6000 and HWLibs builds disagree");
+    return;
+  }
   mach_vm_address_t send = resolve(patcher, index, address, size,
-                                   hwx::kPowerFunctions[hwx::kSendPMCommand]);
+                                   build->powerFunctions[hwx::kSendPMCommand]);
   mach_vm_address_t door = resolve(patcher, index, address, size,
-                                   hwx::kAppsFunctions[hwx::kVideoSendPM]);
+                                   build->appsFunctions[hwx::kVideoSendPM]);
   if (send == 0 || door == 0) {
     publish("off: an AMDRadeonX6000 function did not match the studied build");
     return;
   }
+  gX6000Build = build;
   fnSendPM = reinterpret_cast<t_sendPM>(send);
   gPowerContext = reinterpret_cast<uint64_t>(&gPowerContext);
   gPowerResolved = true;
   KernelPatcher::RouteRequest requests[]{
-      {hwx::kAppsFunctions[hwx::kVideoSendPM].symbol, wrapVideoPM, orgVideoPM}};
+      {build->appsFunctions[hwx::kVideoSendPM].symbol, wrapVideoPM,
+       orgVideoPM}};
   if (patcher.routeMultiple(index, requests, address, size) &&
       orgVideoPM != nullptr) {
     gDoorRouted = true;
@@ -902,13 +917,21 @@ static void onX6000Load(KernelPatcher& patcher, size_t index,
 
 static void onHWLibsLoad(KernelPatcher& patcher, size_t index,
                          mach_vm_address_t address, size_t size) {
-  if (!imageHasUuid(address, size, hwx::kUuid)) {
+  uint8_t uuid[16]{};
+  const hwx::Build* build =
+      readImageUuid(address, size, uuid) ? hwx::findByHwLibsUuid(uuid)
+                                         : nullptr;
+  if (build == nullptr) {
     publish("off: AMDRadeonX6000HWLibs build not validated");
+    return;
+  }
+  if (gX6000Build != nullptr && gX6000Build != build) {
+    publish("off: AMDRadeonX6000HWLibs and AMDRadeonX6000 builds disagree");
     return;
   }
   mach_vm_address_t a[hwx::kCount]{};
   for (size_t i = 0; i < hwx::kCount; i++) {
-    a[i] = resolve(patcher, index, address, size, hwx::kFunctions[i]);
+    a[i] = resolve(patcher, index, address, size, build->functions[i]);
     if (a[i] == 0) {
       publish("off: a HWLibs function did not match the studied build");
       return;
@@ -916,12 +939,13 @@ static void onHWLibsLoad(KernelPatcher& patcher, size_t index,
   }
   mach_vm_address_t b[hwx::kDecodeCount]{};
   for (size_t i = 0; i < hwx::kDecodeCount; i++) {
-    b[i] = resolve(patcher, index, address, size, hwx::kDecodeFunctions[i]);
+    b[i] = resolve(patcher, index, address, size, build->decodeFunctions[i]);
     if (b[i] == 0) {
       publish("off: a HWLibs function did not match the studied build");
       return;
     }
   }
+  gHwLibsBuild = build;
   fnCreateEngine = reinterpret_cast<t_createEngine>(a[hwx::kCreateEngine]);
   fnNotifyEngine = reinterpret_cast<t_notifyEngine>(a[hwx::kNotifyEngine]);
   fnTtlGetIpi = reinterpret_cast<t_ttlGetIpi>(a[hwx::kTtlGetIpi]);
@@ -942,8 +966,8 @@ static void onHWLibsLoad(KernelPatcher& patcher, size_t index,
   gResolved = gDecodeResolved = true;
 
   KernelPatcher::RouteRequest requests[]{
-      {hwx::kFunctions[hwx::kStartMM].symbol, wrapStartMM, orgStartMM},
-      {hwx::kFunctions[hwx::kStopMM].symbol, wrapStopMM, orgStopMM},
+      {build->functions[hwx::kStartMM].symbol, wrapStartMM, orgStartMM},
+      {build->functions[hwx::kStopMM].symbol, wrapStopMM, orgStopMM},
   };
   if (patcher.routeMultiple(index, requests, address, size)) {
     publish("waiting for the driver to create its video queues");
@@ -978,7 +1002,7 @@ PluginConfiguration ADDPR(config){
     arrsize(bootargDebug),
     bootargBeta,
     arrsize(bootargBeta),
-    KernelVersion::Tahoe,  // libraries checked: 26.7.3 only
+    KernelVersion::Sequoia,  // libraries checked: 15.8.2/15.8.3 and 26.7.3
     KernelVersion::Tahoe,
     []() {
       uint32_t mib = kPoolDefaultMiB;

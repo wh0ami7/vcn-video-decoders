@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""gen_expect.py <KDK AMDRadeonX6000HWLibs> <out hwlibs_expect.hpp> <KDK AMDRadeonX6000>
+"""gen_expect.py - generates vcnjpegkext/kext/hwlibs_expect.hpp for one or more
+validated macOS builds (standalone KDK Mach-O binaries or SystemKernelExtensions.kc
+MH_FILESET images).
 
-Writes the table the kext checks at load: for every function it needs, the
-symbol, its offset from the image header and its first 16 bytes, all read from
-the KDK binary of the studied build. Run by hand when a build is added; its
-output is committed as vcnjpegkext/kext/hwlibs_expect.hpp; the kext compares
-the first bytes with the running driver at load and stays off when they differ."""
-import struct, subprocess, sys, uuid
+Usage:
+  gen_expect.py --out <hwlibs_expect.hpp> \
+      --build "26.7.3 (25G342)" <KDK_HWLIBS> <KDK_X6000> \
+      --kc    "15.8.2/15.8.3 (24H232/24H241)" /System/Library/KernelCollections/SystemKernelExtensions.kc
 
-BUILD = "26.7.3 (25G342)"
+Legacy single-build form is also accepted:
+  gen_expect.py <KDK AMDRadeonX6000HWLibs> <out hwlibs_expect.hpp> <KDK AMDRadeonX6000>
+"""
+import argparse, struct, subprocess, sys, uuid
+
+DEFAULT_BUILD = "26.7.3 (25G342)"
 # (enum name, symbol)
 FUNCS = [
     ("kStartMM", "__ZN14AmdTtlServices19startMMEngineQueuesEv"),
@@ -25,7 +30,6 @@ FUNCS = [
     ("kJpegStopQueue", "_jpeg_stop_queue"),
     ("kJpegQueryQueueStatus", "_jpeg_query_queue_status"),
 ]
-# The decode job (kext/kern_start.cpp: decodeRun, poolTake).
 DECODE_FUNCS = [
     ("kSubmitFrame", "__ZN14AmdTtlServices11submitFrameE19AMD_SWIP_QUEUE_TYPEjPv"),
     ("kJpegAllocMemory", "_jpeg_internal_cgs_alloc_memory"),
@@ -33,113 +37,202 @@ DECODE_FUNCS = [
     ("kQueueSubmitFrame", "_queue_jpeg_decode_2_0_submit_frame"),
     ("kJpegSubmitFrame", "_jpeg_submit_frame"),
 ]
-# The power request (kext/kern_start.cpp: powerAsk); these are in AMDRadeonX6000, not in HWLibs.
 POWER_FUNCS = [
     ("kSendPMCommand", "__ZN37AMDRadeonX6000_AMDGraphicsAccelerator13sendPMCommandEPv"),
 ]
-# The door for apps (kext/kern_start.cpp: wrapVideoPM); also in AMDRadeonX6000.
 APPS_FUNCS = [
     ("kVideoSendPM", "__ZN35AMDRadeonX6000_AMDAccelVideoContext13sendPMCommandEPvS0_yPy"),
 ]
 HEAD = 16
 
 
-def macho_info(path):
-    """(uuid bytes, __TEXT vmaddr, [(vmaddr, vmsize, fileoff)]) of a thin x86_64 Mach-O."""
-    d = open(path, "rb").read()
-    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IiiIIIII", d, 0)
-    assert magic == 0xFEEDFACF, "not a 64-bit Mach-O"
-    p, uid, segs, text = 32, None, [], None
+def _parse_macho_at(d, base_off):
+    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<IiiIIIII", d, base_off)
+    assert magic == 0xFEEDFACF, "not a 64-bit Mach-O at 0x%x" % base_off
+    p = base_off + 32
+    uid, segs, text, symtab = None, [], None, None
     for _ in range(ncmds):
         cmd, size = struct.unpack_from("<II", d, p)
         if cmd == 0x1B:
             uid = d[p + 8:p + 24]
         elif cmd == 0x19:
-            name = d[p + 8:p + 24].split(b"\0")[0].decode()
+            name = d[p + 8:p + 24].split(b"\0")[0].decode("ascii", "ignore")
             vmaddr, vmsize, fileoff, _ = struct.unpack_from("<QQQQ", d, p + 24)
             segs.append((vmaddr, vmsize, fileoff))
             if name == "__TEXT":
                 text = vmaddr
+        elif cmd == 0x02:
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", d, p + 8)
+            symtab = (symoff, nsyms, stroff, strsize)
         p += size
-    return d, uid, text, segs
+    return uid, text, segs, symtab
 
 
-def symbols(path):
+def _read_symtab(d, symtab):
     out = {}
-    for line in subprocess.run(["nm", path], capture_output=True, text=True).stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 3 and parts[1] in "tTsSdD":
-            out[parts[2]] = int(parts[0], 16)
+    if not symtab:
+        return out
+    symoff, nsyms, stroff, strsize = symtab
+    strtab = d[stroff:stroff + strsize]
+    for i in range(nsyms):
+        n_strx, n_type, n_sect, n_desc, n_value = struct.unpack_from("<IBBHQ", d, symoff + i * 16)
+        if (n_type & 0x0E) == 0x0E and n_strx < strsize:
+            end = strtab.find(b"\0", n_strx)
+            name = strtab[n_strx:end if end != -1 else strsize].decode("ascii", "ignore")
+            if name and n_value:
+                out[name] = n_value
     return out
 
 
-def read_at(d, segs, addr, n):
+def _read_at(d, segs, addr, n):
     for vmaddr, vmsize, fileoff in segs:
         if vmaddr <= addr < vmaddr + vmsize:
             return d[fileoff + addr - vmaddr:fileoff + addr - vmaddr + n]
     raise SystemExit("address 0x%x is in no segment" % addr)
 
 
-def table(path, funcs=None):
-    d, uid, text, segs = macho_info(path)
-    syms = symbols(path)
+def _rows_from_macho(d, uid, text, segs, syms, funcs, label):
     rows = []
-    for enum, sym in (FUNCS if funcs is None else funcs):
+    for enum, sym in funcs:
         if sym not in syms:
-            raise SystemExit("symbol missing in %s: %s" % (path, sym))
-        rows.append((enum, sym, syms[sym] - text, read_at(d, segs, syms[sym], HEAD)))
+            raise SystemExit("symbol missing in %s: %s" % (label, sym))
+        addr = syms[sym]
+        rows.append((enum, sym, addr - text, _read_at(d, segs, addr, HEAD)))
     return uid, rows
 
 
-if __name__ == "__main__":
-    uid, rows = table(sys.argv[1])
+def table_from_file(path, funcs):
+    d = open(path, "rb").read()
+    uid, text, segs, symtab = _parse_macho_at(d, 0)
+    syms = _read_symtab(d, symtab)
+    if not syms:
+        for line in subprocess.run(["nm", path], capture_output=True, text=True).stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[1] in "tTsSdD":
+                syms[parts[2]] = int(parts[0], 16)
+    return _rows_from_macho(d, uid, text, segs, syms, funcs, path)
+
+
+def build_from_kc(name, kc_path):
+    d = open(kc_path, "rb").read()
+    magic, _, _, filetype, ncmds, _, _, _ = struct.unpack_from("<IiiIIIII", d, 0)
+    assert magic == 0xFEEDFACF and filetype == 12, "not an MH_FILESET kernel collection"
+    p = 32
+    entries = {}
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", d, p)
+        if cmd == 0x80000035:  # LC_FILESET_ENTRY
+            vmaddr, fileoff, str_off, _ = struct.unpack_from("<QQII", d, p + 8)
+            end = d.find(b"\0", p + str_off)
+            entry_id = d[p + str_off:end].decode("ascii", "ignore")
+            entries[entry_id] = (vmaddr, fileoff)
+        p += size
+    hw_id = "com.apple.kext.AMDRadeonX6000HWLibs"
+    x6_id = "com.apple.kext.AMDRadeonX6000"
+    if hw_id not in entries or x6_id not in entries:
+        raise SystemExit("missing AMD kext entries in %s" % kc_path)
+    hw_uid, hw_text, hw_segs, hw_symtab = _parse_macho_at(d, entries[hw_id][1])
+    hw_syms = _read_symtab(d, hw_symtab)
+    _, rows = _rows_from_macho(d, hw_uid, hw_text, hw_segs, hw_syms, FUNCS, hw_id)
+    _, drows = _rows_from_macho(d, hw_uid, hw_text, hw_segs, hw_syms, DECODE_FUNCS, hw_id)
+    x6_uid, x6_text, x6_segs, x6_symtab = _parse_macho_at(d, entries[x6_id][1])
+    x6_syms = _read_symtab(d, x6_symtab)
+    _, xrows = _rows_from_macho(d, x6_uid, x6_text, x6_segs, x6_syms, POWER_FUNCS, x6_id)
+    _, arows = _rows_from_macho(d, x6_uid, x6_text, x6_segs, x6_syms, APPS_FUNCS, x6_id)
+    return (name, hw_uid, x6_uid, rows, drows, xrows, arows)
+
+
+def build_from_pair(name, hwlibs_path, x6000_path):
+    hw_uid, rows = table_from_file(hwlibs_path, FUNCS)
+    _, drows = table_from_file(hwlibs_path, DECODE_FUNCS)
+    x6_uid, xrows = table_from_file(x6000_path, POWER_FUNCS)
+    _, arows = table_from_file(x6000_path, APPS_FUNCS)
+    return (name, hw_uid, x6_uid, rows, drows, xrows, arows)
+
+
+def _fmt_bytes(bs):
+    return ", ".join("0x%02x" % b for b in bs)
+
+
+def _fmt_funcs(rows):
+    lines = ["     {"]
+    for _, sym, off, head in rows:
+        lines.append('         {"%s",\n          0x%x,\n          {%s}},' % (sym, off, _fmt_bytes(head)))
+    lines.append("     },")
+    return "\n".join(lines)
+
+
+def emit_header(builds, out_path):
     o = []
-    o.append("// Generated by tools/gen_expect.py from the KDK AMDRadeonX6000HWLibs of %s. Do not edit." % BUILD)
-    o.append("#pragma once\n#include <stddef.h>\n#include <stdint.h>\n\nnamespace hwx {\n")
-    o.append('constexpr const char* kBuild = "%s";' % BUILD)
-    o.append("// LC_UUID %s" % str(uuid.UUID(bytes=uid)).upper())
-    o.append("constexpr uint8_t kUuid[16]{%s};\n" % ", ".join("0x%02x" % b for b in uid))
+    o.append("// Generated by tools/gen_expect.py from validated macOS KDK / KernelCollection")
+    o.append("// AMDRadeonX6000HWLibs and AMDRadeonX6000 binaries. Do not edit by hand.")
+    o.append("#ifndef KEXT_HWLIBS_EXPECT_HPP_")
+    o.append("#define KEXT_HWLIBS_EXPECT_HPP_\n")
+    o.append("#include <stddef.h>")
+    o.append("#include <stdint.h>")
+    o.append("#include <string.h>\n")
+    o.append("namespace hwx {\n")
     o.append("enum Index : size_t {")
-    for enum, _, _, _ in rows:
+    for enum, _ in FUNCS:
         o.append("  %s," % enum)
     o.append("  kCount\n};\n")
-    o.append("struct Function {\n  const char* symbol;\n  size_t offset;     // from the image header\n"
-             "  uint8_t head[%d];  // the function's first bytes\n};" % HEAD)
-    o.append("constexpr Function kFunctions[kCount]{")
-    for enum, sym, off, head in rows:
-        o.append('    {"%s",\n     0x%x,\n     {%s}},' % (sym, off, ", ".join("0x%02x" % b for b in head)))
-    o.append("};\n")
-    _, drows = table(sys.argv[1], DECODE_FUNCS)
-    o.append("// the decode job")
-    o.append("enum DecodeIndex : size_t {")
-    for enum, _, _, _ in drows:
+    o.append("// the decode job\nenum DecodeIndex : size_t {")
+    for enum, _ in DECODE_FUNCS:
         o.append("  %s," % enum)
     o.append("  kDecodeCount\n};\n")
-    o.append("constexpr Function kDecodeFunctions[kDecodeCount]{")
-    for enum, sym, off, head in drows:
-        o.append('    {"%s",\n     0x%x,\n     {%s}},' % (sym, off, ", ".join("0x%02x" % b for b in head)))
-    o.append("};\n")
-    xuid, xrows = table(sys.argv[3], POWER_FUNCS)
-    o.append("// the power request: AMDRadeonX6000 of the same macOS build")
-    o.append("// LC_UUID %s" % str(uuid.UUID(bytes=xuid)).upper())
-    o.append("constexpr uint8_t kX6000Uuid[16]{%s};\n" % ", ".join("0x%02x" % b for b in xuid))
-    o.append("enum PowerIndex : size_t {")
-    for enum, _, _, _ in xrows:
+    o.append("// the power request: AMDRadeonX6000 of the same macOS build\nenum PowerIndex : size_t {")
+    for enum, _ in POWER_FUNCS:
         o.append("  %s," % enum)
     o.append("  kPowerCount\n};\n")
-    o.append("constexpr Function kPowerFunctions[kPowerCount]{")
-    for enum, sym, off, head in xrows:
-        o.append('    {"%s",\n     0x%x,\n     {%s}},' % (sym, off, ", ".join("0x%02x" % b for b in head)))
-    o.append("};\n")
-    _, arows = table(sys.argv[3], APPS_FUNCS)
-    o.append("// the door for apps: also in AMDRadeonX6000")
-    o.append("enum AppsIndex : size_t {")
-    for enum, _, _, _ in arows:
+    o.append("// the door for apps: also in AMDRadeonX6000\nenum AppsIndex : size_t {")
+    for enum, _ in APPS_FUNCS:
         o.append("  %s," % enum)
     o.append("  kAppsCount\n};\n")
-    o.append("constexpr Function kAppsFunctions[kAppsCount]{")
-    for enum, sym, off, head in arows:
-        o.append('    {"%s",\n     0x%x,\n     {%s}},' % (sym, off, ", ".join("0x%02x" % b for b in head)))
-    o.append("};\n\n}  // namespace hwx")
-    open(sys.argv[2], "w").write("\n".join(o) + "\n")
-    print("wrote %s: %d + %d functions, UUID %s" % (sys.argv[2], len(rows), len(drows), str(uuid.UUID(bytes=uid)).upper()))
+    o.append("struct Function {\n  const char* symbol;\n  size_t offset;     // from the image header\n"
+             "  uint8_t head[%d];  // the function's first bytes\n};\n" % HEAD)
+    o.append("struct Build {\n  const char* name;\n  uint8_t hwlibsUuid[16];\n  uint8_t x6000Uuid[16];\n"
+             "  Function functions[kCount];\n  Function decodeFunctions[kDecodeCount];\n"
+             "  Function powerFunctions[kPowerCount];\n  Function appsFunctions[kAppsCount];\n};\n")
+    o.append("constexpr Build kBuilds[]{")
+    for name, hw_uid, x6_uid, rows, drows, xrows, arows in builds:
+        o.append("    // macOS %s" % name)
+        o.append("    // HWLibs LC_UUID %s" % str(uuid.UUID(bytes=hw_uid)).upper())
+        o.append("    // X6000  LC_UUID %s" % str(uuid.UUID(bytes=x6_uid)).upper())
+        o.append('    {"%s",' % name)
+        o.append("     {%s}," % _fmt_bytes(hw_uid))
+        o.append("     {%s}," % _fmt_bytes(x6_uid))
+        o.append(_fmt_funcs(rows))
+        o.append(_fmt_funcs(drows))
+        o.append(_fmt_funcs(xrows))
+        o.append(_fmt_funcs(arows).rstrip(",") + "},")
+    o.append("};\n")
+    o.append("constexpr size_t kBuildCount = sizeof(kBuilds) / sizeof(kBuilds[0]);\n")
+    o.append("inline const Build* findByHwLibsUuid(const uint8_t uuid[16]) {\n"
+             "  if (uuid == nullptr) return nullptr;\n"
+             "  for (size_t i = 0; i < kBuildCount; i++) {\n"
+             "    if (memcmp(kBuilds[i].hwlibsUuid, uuid, 16) == 0) return &kBuilds[i];\n"
+             "  }\n  return nullptr;\n}\n")
+    o.append("inline const Build* findByX6000Uuid(const uint8_t uuid[16]) {\n"
+             "  if (uuid == nullptr) return nullptr;\n"
+             "  for (size_t i = 0; i < kBuildCount; i++) {\n"
+             "    if (memcmp(kBuilds[i].x6000Uuid, uuid, 16) == 0) return &kBuilds[i];\n"
+             "  }\n  return nullptr;\n}\n")
+    o.append("}  // namespace hwx\n\n#endif  // KEXT_HWLIBS_EXPECT_HPP_")
+    open(out_path, "w").write("\n".join(o) + "\n")
+    print("wrote %s: %d build(s)" % (out_path, len(builds)))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and not sys.argv[1].startswith("-"):
+        emit_header([build_from_pair(DEFAULT_BUILD, sys.argv[1], sys.argv[3])], sys.argv[2])
+    else:
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--out", required=True)
+        ap.add_argument("--build", action="append", nargs=3, metavar=("NAME", "HWLIBS", "X6000"), default=[])
+        ap.add_argument("--kc", action="append", nargs=2, metavar=("NAME", "KC"), default=[])
+        ns = ap.parse_args()
+        builds = [build_from_pair(n, h, x) for n, h, x in ns.build]
+        builds += [build_from_kc(n, kc) for n, kc in ns.kc]
+        if not builds:
+            raise SystemExit("specify at least one --build or --kc")
+        emit_header(builds, ns.out)

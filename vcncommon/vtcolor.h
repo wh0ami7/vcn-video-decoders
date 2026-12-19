@@ -66,6 +66,17 @@ static CFStringRef vt_hdr10plus_key(void) {
                                          : NULL;
 }
 
+// CoreVideo's key for a picture's Dolby Vision RPU payload
+// ("DolbyVisionRPUData", exported in CoreVideo.tbd, weak-linked like
+// HDR10PlusData).
+extern const CFStringRef kCVImageBufferDolbyVisionRPUDataKey
+    __attribute__((weak_import));
+static CFStringRef vt_dvrpu_key(void) {
+  return &kCVImageBufferDolbyVisionRPUDataKey
+             ? kCVImageBufferDolbyVisionRPUDataKey
+             : NULL;
+}
+
 static bool vt_ext_bytes(CMFormatDescriptionRef fmt, CFStringRef key,
                          uint8_t* out, CFIndex n) {
   CFTypeRef v = CMFormatDescriptionGetExtension(fmt, key);
@@ -123,6 +134,14 @@ static void vt_color_merge(VcnColor* out, const VcnColor* a,
     r.has_hdr10plus = false;
     r.hdr10plus_len = 0;
   }
+  const VcnColor* dv = a->has_dvrpu ? a : b;
+  if ((r.has_dvrpu = dv->has_dvrpu) && dv->dvrpu_len <= sizeof(r.dvrpu)) {
+    memcpy(r.dvrpu, dv->dvrpu, dv->dvrpu_len);
+    r.dvrpu_len = dv->dvrpu_len;
+  } else {
+    r.has_dvrpu = false;
+    r.dvrpu_len = 0;
+  }
   *out = r;
 }
 
@@ -165,6 +184,98 @@ static void vt_color_attach(CVBufferRef b, const VcnColor* c) {
                  c->has_hdr10plus && c->hdr10plus_len > 0 &&
                      c->hdr10plus_len <= sizeof(c->hdr10plus),
                  c->hdr10plus, (CFIndex)c->hdr10plus_len);
+  CFStringRef dv = vt_dvrpu_key();
+  if (dv)
+    vt_set_bytes(b, dv,
+                 c->has_dvrpu && c->dvrpu_len > 0 &&
+                     c->dvrpu_len <= sizeof(c->dvrpu),
+                 c->dvrpu, (CFIndex)c->dvrpu_len);
+}
+
+// Active display geometry of a decoded picture (AV1 FrameWidth/UpscaledWidth
+// vs RenderWidth, matching CoreMedia FigAV1Bridge_GetSeqOBU_VUI_AspectRatio).
+// Sets CleanAperture when the backing surface is larger than the active
+// picture and PixelAspectRatio when render dimensions imply non-square pixels,
+// clearing stale keys on pooled buffers.
+typedef struct {
+  uint32_t frameW, frameH;
+  uint32_t renderW, renderH;
+} VcnGeometry;
+
+static uint64_t vt_gcd64(uint64_t a, uint64_t b) {
+  while (b) {
+    uint64_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a ? a : 1;
+}
+
+static void vt_geometry_attach(CVBufferRef b, const VcnGeometry* g) {
+  if (!b) return;
+  if (!g || g->frameW == 0 || g->frameH == 0) {
+    CVBufferRemoveAttachment(b, kCVImageBufferCleanApertureKey);
+    CVBufferRemoveAttachment(b, kCVImageBufferPixelAspectRatioKey);
+    return;
+  }
+  size_t pbW = CVPixelBufferGetWidth((CVPixelBufferRef)b);
+  size_t pbH = CVPixelBufferGetHeight((CVPixelBufferRef)b);
+  if (pbW > g->frameW || pbH > g->frameH) {
+    int32_t cw = (int32_t)g->frameW, ch = (int32_t)g->frameH, z = 0;
+    CFNumberRef cfW = CFNumberCreate(NULL, kCFNumberSInt32Type, &cw);
+    CFNumberRef cfH = CFNumberCreate(NULL, kCFNumberSInt32Type, &ch);
+    CFNumberRef cfZ = CFNumberCreate(NULL, kCFNumberSInt32Type, &z);
+    if (cfW && cfH && cfZ) {
+      const void* k[] = {
+          kCVImageBufferCleanApertureWidthKey,
+          kCVImageBufferCleanApertureHeightKey,
+          kCVImageBufferCleanApertureHorizontalOffsetKey,
+          kCVImageBufferCleanApertureVerticalOffsetKey,
+      };
+      const void* v[] = {cfW, cfH, cfZ, cfZ};
+      CFDictionaryRef ca = CFDictionaryCreate(
+          NULL, k, v, 4, &kCFTypeDictionaryKeyCallBacks,
+          &kCFTypeDictionaryValueCallBacks);
+      vt_set_or_remove(b, kCVImageBufferCleanApertureKey, ca);
+      if (ca) CFRelease(ca);
+    }
+    if (cfW) CFRelease(cfW);
+    if (cfH) CFRelease(cfH);
+    if (cfZ) CFRelease(cfZ);
+  } else {
+    CVBufferRemoveAttachment(b, kCVImageBufferCleanApertureKey);
+  }
+  uint32_t rw = g->renderW ? g->renderW : g->frameW;
+  uint32_t rh = g->renderH ? g->renderH : g->frameH;
+  if (rw != g->frameW || rh != g->frameH) {
+    uint64_t num = (uint64_t)rw * (uint64_t)g->frameH;
+    uint64_t den = (uint64_t)rh * (uint64_t)g->frameW;
+    uint64_t d = vt_gcd64(num, den);
+    int32_t hs = (int32_t)(num / d);
+    int32_t vs = (int32_t)(den / d);
+    if (hs > 0 && vs > 0 && hs != vs) {
+      CFNumberRef cfHs = CFNumberCreate(NULL, kCFNumberSInt32Type, &hs);
+      CFNumberRef cfVs = CFNumberCreate(NULL, kCFNumberSInt32Type, &vs);
+      if (cfHs && cfVs) {
+        const void* k[] = {
+            kCVImageBufferPixelAspectRatioHorizontalSpacingKey,
+            kCVImageBufferPixelAspectRatioVerticalSpacingKey,
+        };
+        const void* v[] = {cfHs, cfVs};
+        CFDictionaryRef par = CFDictionaryCreate(
+            NULL, k, v, 2, &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks);
+        vt_set_or_remove(b, kCVImageBufferPixelAspectRatioKey, par);
+        if (par) CFRelease(par);
+      }
+      if (cfHs) CFRelease(cfHs);
+      if (cfVs) CFRelease(cfVs);
+    } else {
+      CVBufferRemoveAttachment(b, kCVImageBufferPixelAspectRatioKey);
+    }
+  } else {
+    CVBufferRemoveAttachment(b, kCVImageBufferPixelAspectRatioKey);
+  }
 }
 
 #endif  // VCNCOMMON_VTCOLOR_H_

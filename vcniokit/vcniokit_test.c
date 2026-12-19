@@ -199,6 +199,7 @@ static void test_mock_transport_and_guard(void) {
   assert(vcniokit_create_context(c, VCN_CODEC_HEVC10_ENC, 5120, 2880, false,
                                  132297u, &ctx) == VCNIOKIT_OK);
   assert(ctx.contextId == 1u);
+  assert(m.lastCreate.legacyVclkFloor == 132297u);
   assert(m.lastCreate.vclkFloor == 132297u);
   assert(m.lastCreate.minMclk == 40000u);
   assert(m.lastCreate.vcnInstance == 0u);

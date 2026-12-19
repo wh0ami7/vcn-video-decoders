@@ -652,21 +652,31 @@ static void color_tests(void) {
           got == noErr && propagate == kCFBooleanTrue);
   if (sup) CFRelease(sup);
   if (propagate) CFRelease(propagate);
+  static const uint8_t dv[] = {0x19, 0x08, 0x09, 0x00, 0x00, 0x03, 0x01};
+  CFStringRef dvKey = vt_dvrpu_key();
   streamColor.has_hdr10plus = true;
   memcpy(streamColor.hdr10plus, hp, sizeof(hp));
   streamColor.hdr10plus_len = sizeof(hp);
+  streamColor.has_dvrpu = true;
+  memcpy(streamColor.dvrpu, dv, sizeof(dv));
+  streamColor.dvrpu_len = sizeof(dv);
   decode_with(pqOnly);
-  expect("AV1: a frame's HDR10+ is on its picture as HDR10PlusData",
+  expect("AV1: a frame's HDR10+ and Dolby Vision RPU are attached",
          hpKey && CFEqual(hpKey, CFSTR("HDR10PlusData")) &&
              has_bytes(hpKey, hp, sizeof(hp)) &&
-             has_bytes(CFSTR("HDR10PlusMetadata"), NULL, 0));
+             has_bytes(CFSTR("HDR10PlusMetadata"), NULL, 0) && dvKey &&
+             has_bytes(dvKey, dv, sizeof(dv)));
   streamColor.has_hdr10plus = false;
   streamColor.hdr10plus_len = 0;
+  streamColor.has_dvrpu = false;
+  streamColor.dvrpu_len = 0;
   decode_with(pqOnly);
-  expect("AV1: the next frame without HDR10+ has none",
-         has_bytes(hpKey, NULL, 0));
+  expect("AV1: the next frame without HDR10+ or DV RPU has neither",
+         has_bytes(hpKey, NULL, 0) && has_bytes(dvKey, NULL, 0));
   streamColor.has_hdr10plus = true;
   streamColor.hdr10plus_len = sizeof(hp);
+  streamColor.has_dvrpu = true;
+  streamColor.dvrpu_len = sizeof(dv);
   OSStatus set = base_set_property(
       (CMBaseObjectRef)dec,
       kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
@@ -676,9 +686,9 @@ static void color_tests(void) {
       kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata, NULL,
       &propagate);
   decode_with(pqOnly);
-  expect("AV1: with PropagatePerFrameHDRDisplayMetadata off, no HDR10+",
+  expect("AV1: with PropagatePerFrameHDRDisplayMetadata off, no HDR10+ or DV RPU",
          set == noErr && got == noErr && propagate == kCFBooleanFalse &&
-             has_bytes(hpKey, NULL, 0) &&
+             has_bytes(hpKey, NULL, 0) && has_bytes(dvKey, NULL, 0) &&
              has_name(kCVImageBufferColorPrimariesKey,
                       kCVImageBufferColorPrimaries_ITU_R_2020));
   if (propagate) CFRelease(propagate);
@@ -687,8 +697,8 @@ static void color_tests(void) {
       kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
       kCFBooleanTrue);
   decode_with(pqOnly);
-  expect("AV1: ... and with it on again, HDR10+ is back",
-         has_bytes(hpKey, hp, sizeof(hp)));
+  expect("AV1: ... and with it on again, HDR10+ and DV RPU are back",
+         has_bytes(hpKey, hp, sizeof(hp)) && has_bytes(dvKey, dv, sizeof(dv)));
   expect("AV1: the property takes only a boolean",
          base_set_property(
              (CMBaseObjectRef)dec,
@@ -696,6 +706,8 @@ static void color_tests(void) {
              kCFNull) == kVTParameterErr);
   streamColor.has_hdr10plus = false;
   streamColor.hdr10plus_len = 0;
+  streamColor.has_dvrpu = false;
+  streamColor.dvrpu_len = 0;
 #else
   CFDictionaryRef sup = NULL;
   dec_copy_supported_properties(dec, &sup);
@@ -1164,6 +1176,85 @@ int main(void) {
   base_finalize((CMBaseObjectRef)dec);
   free(dec);
   CFRelease(withCfg);
+#elif defined(TEST_JPEG)
+  {
+    expect("JPEG: tile vtable entries are wired",
+           kDecoderClass.startTileSession == dec_start_tile_session &&
+               kDecoderClass.decodeTile == dec_decode_tile);
+    CVPixelBufferRef tile420 = NULL, canvas420 = NULL;
+    CVPixelBufferRef tile422 = NULL, canvas422 = NULL;
+    CVPixelBufferCreate(NULL, 8, 8,
+                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, NULL,
+                        &tile420);
+    CVPixelBufferCreate(NULL, 12, 12,
+                        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, NULL,
+                        &canvas420);
+    CVPixelBufferCreate(NULL, 8, 6,
+                        kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, NULL,
+                        &tile422);
+    CVPixelBufferCreate(NULL, 12, 10,
+                        kCVPixelFormatType_422YpCbCr8BiPlanarFullRange, NULL,
+                        &canvas422);
+    CVPixelBufferLockBaseAddress(tile420, 0);
+    memset(CVPixelBufferGetBaseAddressOfPlane(tile420, 0), 0xA5,
+           CVPixelBufferGetBytesPerRowOfPlane(tile420, 0) * 8);
+    memset(CVPixelBufferGetBaseAddressOfPlane(tile420, 1), 0x5A,
+           CVPixelBufferGetBytesPerRowOfPlane(tile420, 1) * 4);
+    CVPixelBufferUnlockBaseAddress(tile420, 0);
+    CVPixelBufferLockBaseAddress(canvas420, 0);
+    memset(CVPixelBufferGetBaseAddressOfPlane(canvas420, 0), 0,
+           CVPixelBufferGetBytesPerRowOfPlane(canvas420, 0) * 12);
+    memset(CVPixelBufferGetBaseAddressOfPlane(canvas420, 1), 0,
+           CVPixelBufferGetBytesPerRowOfPlane(canvas420, 1) * 6);
+    CVPixelBufferUnlockBaseAddress(canvas420, 0);
+    OSStatus rc420 = jpeg_tile_copy(tile420, canvas420, 6, 6);
+    bool ok420 = (rc420 == noErr);
+    CVPixelBufferLockBaseAddress(canvas420, kCVPixelBufferLock_ReadOnly);
+    const uint8_t* y0 = CVPixelBufferGetBaseAddressOfPlane(canvas420, 0);
+    const uint8_t* c0 = CVPixelBufferGetBaseAddressOfPlane(canvas420, 1);
+    size_t yp = CVPixelBufferGetBytesPerRowOfPlane(canvas420, 0);
+    size_t cp = CVPixelBufferGetBytesPerRowOfPlane(canvas420, 1);
+    ok420 &= (y0[5 * yp + 6] == 0 && y0[6 * yp + 6] == 0xA5 &&
+              y0[11 * yp + 11] == 0xA5 && c0[2 * cp + 6] == 0 &&
+              c0[3 * cp + 6] == 0x5A && c0[5 * cp + 11] == 0x5A);
+    CVPixelBufferUnlockBaseAddress(canvas420, kCVPixelBufferLock_ReadOnly);
+    expect("JPEG: 4:2:0 tile copy clips and lands at exact (x, y)", ok420);
+
+    CVPixelBufferLockBaseAddress(tile422, 0);
+    memset(CVPixelBufferGetBaseAddressOfPlane(tile422, 0), 0xC3,
+           CVPixelBufferGetBytesPerRowOfPlane(tile422, 0) * 6);
+    memset(CVPixelBufferGetBaseAddressOfPlane(tile422, 1), 0x3C,
+           CVPixelBufferGetBytesPerRowOfPlane(tile422, 1) * 6);
+    CVPixelBufferUnlockBaseAddress(tile422, 0);
+    CVPixelBufferLockBaseAddress(canvas422, 0);
+    memset(CVPixelBufferGetBaseAddressOfPlane(canvas422, 0), 0,
+           CVPixelBufferGetBytesPerRowOfPlane(canvas422, 0) * 10);
+    memset(CVPixelBufferGetBaseAddressOfPlane(canvas422, 1), 0,
+           CVPixelBufferGetBytesPerRowOfPlane(canvas422, 1) * 10);
+    CVPixelBufferUnlockBaseAddress(canvas422, 0);
+    OSStatus rc422 = jpeg_tile_copy(tile422, canvas422, 4, 3);
+    bool ok422 = (rc422 == noErr);
+    CVPixelBufferLockBaseAddress(canvas422, kCVPixelBufferLock_ReadOnly);
+    const uint8_t* y2 = CVPixelBufferGetBaseAddressOfPlane(canvas422, 0);
+    const uint8_t* c2 = CVPixelBufferGetBaseAddressOfPlane(canvas422, 1);
+    size_t yp2 = CVPixelBufferGetBytesPerRowOfPlane(canvas422, 0);
+    size_t cp2 = CVPixelBufferGetBytesPerRowOfPlane(canvas422, 1);
+    ok422 &= (y2[2 * yp2 + 4] == 0 && y2[3 * yp2 + 4] == 0xC3 &&
+              y2[8 * yp2 + 11] == 0xC3 && c2[2 * cp2 + 4] == 0 &&
+              c2[3 * cp2 + 4] == 0x3C && c2[8 * cp2 + 11] == 0x3C);
+    CVPixelBufferUnlockBaseAddress(canvas422, kCVPixelBufferLock_ReadOnly);
+    expect("JPEG: 4:2:2 tile copy handles odd y and exact plane strides", ok422);
+
+    expect("JPEG: tile copy refuses 4:2:0/4:2:2 mismatch and odd 4:2:0 origin",
+           jpeg_tile_copy(tile420, canvas422, 0, 0) ==
+                   kVTVideoDecoderUnsupportedDataFormatErr &&
+               jpeg_tile_copy(tile420, canvas420, 1, 0) == kVTParameterErr &&
+               jpeg_tile_copy(tile420, canvas420, 0, 1) == kVTParameterErr);
+    CVPixelBufferRelease(tile420);
+    CVPixelBufferRelease(canvas420);
+    CVPixelBufferRelease(tile422);
+    CVPixelBufferRelease(canvas422);
+  }
 #endif
 
   // Every session is finalized by now: a plug-in that keeps a reference to a

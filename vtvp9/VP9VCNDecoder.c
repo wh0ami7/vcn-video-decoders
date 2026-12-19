@@ -108,6 +108,7 @@ typedef struct {
   bool invalidated;
   CVPixelBufferRef
       lastFrame;  // retained shown frame of the chunk being decoded
+  VcnGeometry lastGeom;
   pthread_mutex_t lock;
   // What canAcceptFormatDescription reads, under meta. A decode holds lock
   // for as long as the GPU takes; meta is never held across a driver call.
@@ -541,6 +542,11 @@ static void on_output(void* ctx, CVPixelBufferRef frame, const VP9Parser* p,
   // that rule.
   if (s->lastFrame) CVPixelBufferRelease(s->lastFrame);
   s->lastFrame = CVPixelBufferRetain(frame);
+  (void)p;
+  s->lastGeom.frameW = w;
+  s->lastGeom.frameH = h;
+  s->lastGeom.renderW = w;
+  s->lastGeom.renderH = h;
 }
 
 static double now_ms(void) {
@@ -684,6 +690,7 @@ static void decode_and_emit(State* s, VTVideoDecoderFrame frame,
     // names.
     vt_color_merge(&c, &s->fmtColor, &c);
     vt_color_attach(out, &c);
+    vt_geometry_attach(out, &s->lastGeom);
   }
   double decode = now_ms() - started;
   // A sample with only a hidden frame carries another frame's time: it is

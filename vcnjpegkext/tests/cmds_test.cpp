@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "hwlibs_expect.hpp"
 #include "jpeg_cmds.hpp"
 #include "jpeg_normalize.hpp"
 #include "jpeg_power.hpp"
@@ -262,6 +263,27 @@ static int unit(const char* samplePath) {
           "decodeParams for NV12 gives what the decode stage always sent");
   }
   CHECK(sizeof(jp::Result) == 944, "Result is 944 bytes");
+  {
+    static const uint8_t kTahoeHw[16]{0x5c, 0xd4, 0xbc, 0x0c, 0xc2, 0x25, 0x36, 0x5f,
+                                      0xa8, 0x72, 0xc8, 0x85, 0x57, 0x5b, 0x9a, 0x19};
+    static const uint8_t kTahoeX6[16]{0x15, 0x40, 0xd0, 0x89, 0xee, 0x2d, 0x33, 0x39,
+                                      0xb5, 0xa8, 0x20, 0x24, 0xf9, 0xe3, 0x85, 0x81};
+    static const uint8_t kSeqHw[16]{0x9e, 0x9a, 0x8a, 0x30, 0x56, 0xf9, 0x35, 0x56,
+                                    0x8e, 0x40, 0x37, 0xbb, 0xfe, 0x44, 0x42, 0x45};
+    static const uint8_t kSeqX6[16]{0x43, 0x40, 0x53, 0xd5, 0x9b, 0x03, 0x3a, 0xa8,
+                                    0x96, 0x93, 0xbd, 0xb3, 0xd4, 0x1e, 0x70, 0xc0};
+    static const uint8_t kBad[16]{0};
+    const hwx::Build* tHw = hwx::findByHwLibsUuid(kTahoeHw);
+    const hwx::Build* tX6 = hwx::findByX6000Uuid(kTahoeX6);
+    const hwx::Build* sHw = hwx::findByHwLibsUuid(kSeqHw);
+    const hwx::Build* sX6 = hwx::findByX6000Uuid(kSeqX6);
+    CHECK(hwx::kBuildCount >= 2 && tHw != nullptr && tHw == tX6 &&
+              sHw != nullptr && sHw == sX6 && tHw != sHw,
+          "hwlibs_expect resolves both Tahoe 25G342 and Sequoia 24H232/24H241");
+    CHECK(hwx::findByHwLibsUuid(kBad) == nullptr &&
+              hwx::findByX6000Uuid(kBad) == nullptr,
+          "hwlibs_expect refuses unknown UUIDs");
+  }
   printf("%s\n", fails == 0 ? "UNIT PASSED" : "UNIT FAILED");
   return fails == 0 ? 0 : 1;
 }

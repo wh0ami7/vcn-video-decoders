@@ -25,6 +25,7 @@
 //                              exit status 0 = pass)
 #include <CoreMedia/CoreMedia.h>
 #include <CoreVideo/CoreVideo.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -514,6 +515,270 @@ static void test_attach(void) {
   CFRelease(ext);
 }
 
+typedef struct {
+  uint8_t* out;
+  size_t cap;
+  size_t bitPos;
+} BitW;
+static void bw_put(BitW* w, uint32_t v, int n) {
+  for (int i = n - 1; i >= 0; i--) {
+    size_t bi = w->bitPos >> 3;
+    if (bi < w->cap) {
+      if ((w->bitPos & 7) == 0) w->out[bi] = 0;
+      if ((v >> i) & 1u) w->out[bi] |= (uint8_t)(1u << (7 - (w->bitPos & 7)));
+    }
+    w->bitPos++;
+  }
+}
+
+static size_t build_dvrpu_obu(uint8_t* dst, size_t cap, const uint8_t* rpu,
+                              size_t rpuLen) {
+  uint8_t payload[2048];
+  memset(payload, 0, sizeof(payload));
+  payload[0] = 4;     // METADATA_TYPE_ITUT_T35
+  payload[1] = 0xB5;  // country_code = USA
+  BitW w = {payload + 2, sizeof(payload) - 2, 0};
+  bw_put(&w, 0x003Bu, 16);       // terminal_provider_code = Dolby
+  bw_put(&w, 0x00000800u, 32);   // provider_oriented_code
+  bw_put(&w, 0u, 2);             // emdf_version = 0
+  bw_put(&w, 6u, 3);             // key_id = 6
+  bw_put(&w, 31u, 5);            // payload_id = 31 (ext)
+  bw_put(&w, 6u, 5);             // ext1 = 6
+  bw_put(&w, 1u, 1);             // more = 1
+  bw_put(&w, 1u, 5);             // ext2 = 1
+  bw_put(&w, 0u, 1);             // more = 0
+  bw_put(&w, 0u, 4);             // smploffste/duratione/groupide/codecdatae
+  bw_put(&w, 1u, 1);             // discard_unknown_payload = 1
+  if (rpuLen < 256) {
+    bw_put(&w, (uint32_t)rpuLen, 8);
+    bw_put(&w, 0u, 1);
+  } else {
+    uint32_t hi = (uint32_t)((rpuLen - 256) >> 8);
+    uint32_t lo = (uint32_t)((rpuLen - 256) & 0xFFu);
+    bw_put(&w, hi, 8);
+    bw_put(&w, 1u, 1);
+    bw_put(&w, lo, 8);
+    bw_put(&w, 0u, 1);
+  }
+  for (size_t i = 0; i < rpuLen; i++) bw_put(&w, rpu[i], 8);
+  bw_put(&w, 0u, 5);  // end payload_id = 0
+  bw_put(&w, 1u, 2);  // protection_length_primary = 1
+  bw_put(&w, 0u, 2);  // protection_length_secondary = 0
+  bw_put(&w, 0u, 8);  // protection_bits_primary = 0
+  bw_put(&w, 1u, 1);  // OBU trailing one bit
+  while (w.bitPos & 7) bw_put(&w, 0u, 1);
+  size_t plen = 2 + (w.bitPos >> 3);
+  if (plen + 8 > cap) return 0;
+  // Build OBU_METADATA (type 5) with LEB128 size (handles >=128 bytes).
+  size_t o = 0;
+  dst[o++] = (5u << 3) | 2u;
+  size_t rem = plen;
+  do {
+    uint8_t b = (uint8_t)(rem & 0x7Fu);
+    rem >>= 7;
+    if (rem) b |= 0x80u;
+    dst[o++] = b;
+  } while (rem);
+  memcpy(dst + o, payload, plen);
+  return o + plen;
+}
+
+static void test_av1_coremedia_parity_and_geometry(void) {
+  typedef OSStatus (*CopyHpFn)(const uint8_t*, size_t, CFDataRef*);
+  typedef OSStatus (*CopyDvFn)(const uint8_t*, size_t, size_t*, CFDataRef*);
+  CopyHpFn cmCopyHp = (CopyHpFn)dlsym(
+      RTLD_DEFAULT, "FigAV1Bridge_CopyITU_T_T35MetadataHDR10PlusMetadata");
+  CopyDvFn cmCopyDv = (CopyDvFn)dlsym(
+      RTLD_DEFAULT,
+      "FigAV1Bridge_CopyITU_T_T35MetadataDolbyVisionRPURawByteSequence");
+
+  // 1. HDR10+ >256 bytes (300 bytes) + strict header validation + live
+  //    CoreMedia byte-for-byte parity.
+  uint8_t hpBig[300];
+  hpBig[0] = 0xB5;
+  hpBig[1] = 0x00;
+  hpBig[2] = 0x3C;
+  hpBig[3] = 0x00;
+  hpBig[4] = 0x01;
+  hpBig[5] = 0x04;
+  hpBig[6] = 0x01;
+  hpBig[7] = 0x40;
+  for (size_t i = 8; i < sizeof(hpBig); i++) hpBig[i] = (uint8_t)(i * 7u + 3u);
+  uint8_t hpObu[512], hpObuRaw[512];
+  size_t hpObuLen = 0, hpObuRawLen = 0;
+  {
+    uint8_t pld[304];
+    pld[0] = 4;
+    memcpy(pld + 1, hpBig, sizeof(hpBig));
+    pld[1 + sizeof(hpBig)] = 0x80;
+    size_t plen = 2 + sizeof(hpBig);
+    hpObu[hpObuLen++] = (5u << 3) | 2u;
+    hpObu[hpObuLen++] = (uint8_t)((plen & 0x7Fu) | 0x80u);
+    hpObu[hpObuLen++] = (uint8_t)(plen >> 7);
+    memcpy(hpObu + hpObuLen, pld, plen);
+    hpObuLen += plen;
+
+    size_t plenRaw = 1 + sizeof(hpBig);
+    hpObuRaw[hpObuRawLen++] = (5u << 3) | 2u;
+    hpObuRaw[hpObuRawLen++] = (uint8_t)((plenRaw & 0x7Fu) | 0x80u);
+    hpObuRaw[hpObuRawLen++] = (uint8_t)(plenRaw >> 7);
+    memcpy(hpObuRaw + hpObuRawLen, pld, plenRaw);
+    hpObuRawLen += plenRaw;
+  }
+  AV1Parser p;
+  av1_parser_init(&p);
+  uint8_t hpOut[512] = {0};
+  size_t hpOutLen = 0;
+  bool parsedBig =
+      !av1_parse_temporal_unit(&p, hpObu, hpObuLen, no_frames, NULL) &&
+      av1_hdr_hdr10plus(&p.hdr, hpOut, sizeof(hpOut), &hpOutLen) &&
+      hpOutLen == sizeof(hpBig) && !memcmp(hpOut, hpBig, sizeof(hpBig));
+  if (cmCopyHp) {
+    CFDataRef cmData = NULL;
+    OSStatus sr = cmCopyHp(hpObuRaw, hpObuRawLen, &cmData);
+    parsedBig = parsedBig && sr == noErr && cmData &&
+                CFDataGetLength(cmData) == (CFIndex)hpOutLen &&
+                !memcmp(CFDataGetBytePtr(cmData), hpOut, hpOutLen);
+    if (cmData) CFRelease(cmData);
+  }
+  expect("AV1: 300-byte HDR10+ OBU matches CoreMedia byte-for-byte", parsedBig);
+  av1_parser_free(&p);
+
+  // Invalid HDR10+ header (wrong app_ver / wrong num_windows / too short):
+  // refused cleanly.
+  static const uint8_t kBadHp[3][9] = {
+      {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x02, 0x40, 0x00},  // app_ver=2
+      {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x80, 0x00},  // num_win=2
+      {0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x40, 0x00},  // len=8 below
+  };
+  bool badRejected = true;
+  for (int i = 0; i < 3; i++) {
+    av1_parser_init(&p);
+    uint8_t obu[32] = {4}, tu[64];
+    size_t sz = (i == 2) ? 8 : 9;
+    memcpy(obu + 1, kBadHp[i], sz);
+    obu[1 + sz] = 0x80;
+    size_t tn = obu_append(tu, 0, 5, obu, 2 + sz);
+    av1_parse_temporal_unit(&p, tu, tn, no_frames, NULL);
+    if (av1_hdr_hdr10plus(&p.hdr, hpOut, sizeof(hpOut), &hpOutLen))
+      badRejected = false;
+    av1_parser_free(&p);
+  }
+  expect("AV1: malformed HDR10+ header (app_ver/num_windows/short) is refused",
+         badRejected);
+
+  // 2. Dolby Vision RPU (Profile 10) EMDF: short with EPB patterns + 300-byte
+  //    (2-chunk variable_bits(8)), compared byte-for-byte with CoreMedia.
+  static const uint8_t kRpuShort[] = {
+      0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+      0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x00, 0x04,
+      0xAA, 0x55};
+  uint8_t rpuLong[300];
+  for (size_t i = 0; i < sizeof(rpuLong); i++)
+    rpuLong[i] = (i % 19 == 0 || i % 19 == 1) ? 0x00 : (uint8_t)(i & 0xFFu);
+  const uint8_t* rpus[2] = {kRpuShort, rpuLong};
+  const size_t rpuLens[2] = {sizeof(kRpuShort), sizeof(rpuLong)};
+  for (int i = 0; i < 2; i++) {
+    uint8_t dvObu[1024];
+    size_t dvObuLen = build_dvrpu_obu(dvObu, sizeof(dvObu), rpus[i], rpuLens[i]);
+    av1_parser_init(&p);
+    uint8_t dvOut[AV1_MAX_DVRPU_BYTES] = {0};
+    size_t dvOutLen = 0;
+    bool ok = dvObuLen > 0 &&
+              !av1_parse_temporal_unit(&p, dvObu, dvObuLen, no_frames, NULL) &&
+              av1_hdr_dvrpu(&p.hdr, dvOut, sizeof(dvOut), &dvOutLen) &&
+              dvOutLen > rpuLens[i] && dvOut[0] == 0x19;
+    if (cmCopyDv) {
+      size_t cmLen = 0;
+      CFDataRef cmData = NULL;
+      OSStatus sr = cmCopyDv(dvObu, dvObuLen, &cmLen, &cmData);
+      ok = ok && sr == noErr && cmData && cmLen == dvOutLen &&
+           CFDataGetLength(cmData) == (CFIndex)dvOutLen &&
+           !memcmp(CFDataGetBytePtr(cmData), dvOut, dvOutLen);
+      if (cmData) CFRelease(cmData);
+    }
+    expect(i == 0
+               ? "AV1: Dolby Vision RPU (EPB edge cases) matches CoreMedia "
+                 "byte-for-byte"
+               : "AV1: 300-byte Dolby Vision RPU (varbits8) matches CoreMedia "
+                 "byte-for-byte",
+           ok);
+    av1_parser_free(&p);
+  }
+
+  // 3. Dolby Vision RPU + CleanAperture + PixelAspectRatio CVPixelBuffer
+  //    attachment & pool-reuse clearing.
+  CVPixelBufferRef pb = NULL;
+  assert(CVPixelBufferCreate(NULL, 64, 48,
+                             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                             NULL, &pb) == kCVReturnSuccess);
+  VcnColor c;
+  vcn_color_clear(&c);
+  static const uint8_t kDvSample[] = {0x19, 0x01, 0x00, 0x00, 0x03, 0x00};
+  c.has_dvrpu = true;
+  memcpy(c.dvrpu, kDvSample, sizeof(kDvSample));
+  c.dvrpu_len = sizeof(kDvSample);
+  vt_color_attach(pb, &c);
+  CFTypeRef dvAtt =
+      CVBufferCopyAttachment(pb, CFSTR("DolbyVisionRPUData"), NULL);
+  expect("attach: DolbyVisionRPUData attached with exact bytes",
+         vt_dvrpu_key() &&
+             CFEqual(vt_dvrpu_key(), CFSTR("DolbyVisionRPUData")) && dvAtt &&
+             CFGetTypeID(dvAtt) == CFDataGetTypeID() &&
+             CFDataGetLength((CFDataRef)dvAtt) == (CFIndex)sizeof(kDvSample) &&
+             !memcmp(CFDataGetBytePtr((CFDataRef)dvAtt), kDvSample,
+                     sizeof(kDvSample)));
+  if (dvAtt) CFRelease(dvAtt);
+  c.has_dvrpu = false;
+  c.dvrpu_len = 0;
+  vt_color_attach(pb, &c);
+  dvAtt = CVBufferCopyAttachment(pb, CFSTR("DolbyVisionRPUData"), NULL);
+  expect("attach: DolbyVisionRPUData removed on pool reuse", !dvAtt);
+  if (dvAtt) CFRelease(dvAtt);
+
+  VcnGeometry g = {.frameW = 48, .frameH = 36, .renderW = 64, .renderH = 36};
+  vt_geometry_attach(pb, &g);
+  CFDictionaryRef ca = (CFDictionaryRef)CVBufferCopyAttachment(
+      pb, kCVImageBufferCleanApertureKey, NULL);
+  CFDictionaryRef par = (CFDictionaryRef)CVBufferCopyAttachment(
+      pb, kCVImageBufferPixelAspectRatioKey, NULL);
+  int32_t caW = 0, caH = 0, parH = 0, parV = 0;
+  if (ca) {
+    CFNumberGetValue(
+        CFDictionaryGetValue(ca, kCVImageBufferCleanApertureWidthKey),
+        kCFNumberSInt32Type, &caW);
+    CFNumberGetValue(
+        CFDictionaryGetValue(ca, kCVImageBufferCleanApertureHeightKey),
+        kCFNumberSInt32Type, &caH);
+  }
+  if (par) {
+    CFNumberGetValue(
+        CFDictionaryGetValue(
+            par, kCVImageBufferPixelAspectRatioHorizontalSpacingKey),
+        kCFNumberSInt32Type, &parH);
+    CFNumberGetValue(
+        CFDictionaryGetValue(
+            par, kCVImageBufferPixelAspectRatioVerticalSpacingKey),
+        kCFNumberSInt32Type, &parV);
+  }
+  expect("attach: CleanAperture 48x36 and reduced PAR 4:3",
+         ca && par && caW == 48 && caH == 36 && parH == 4 && parV == 3);
+  if (ca) CFRelease(ca);
+  if (par) CFRelease(par);
+
+  VcnGeometry sq = {.frameW = 64, .frameH = 48, .renderW = 64, .renderH = 48};
+  vt_geometry_attach(pb, &sq);
+  ca = (CFDictionaryRef)CVBufferCopyAttachment(
+      pb, kCVImageBufferCleanApertureKey, NULL);
+  par = (CFDictionaryRef)CVBufferCopyAttachment(
+      pb, kCVImageBufferPixelAspectRatioKey, NULL);
+  expect("attach: full square-pixel frame clears CleanAperture and PAR",
+         !ca && !par);
+  if (ca) CFRelease(ca);
+  if (par) CFRelease(par);
+  CVPixelBufferRelease(pb);
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   test_names();
@@ -521,6 +786,7 @@ int main(int argc, char** argv) {
   test_av1_hdr10plus_frames(argc > 1 ? argv[1] : NULL);
   test_vp9();
   test_attach();
+  test_av1_coremedia_parity_and_geometry();
   printf("%s\n", failures ? "FAIL" : "PASS colortest");
   return failures ? 1 : 0;
 }

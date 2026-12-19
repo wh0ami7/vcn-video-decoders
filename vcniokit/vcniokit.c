@@ -248,6 +248,7 @@ VcnIOKitStatus vcniokit_create_context(VcnIOKitClient* client,
   inInfo.vcnInstance = lease.instance;
   inInfo.channelMode = (uint32_t)lease.channel;
   inInfo.highPriority = lowLatency ? 1u : 0u;
+  inInfo.legacyVclkFloor = vclkFloor;
   inInfo.vclkFloor = vclkFloor;
   inInfo.minMclk = vclkFloor ? 40000u : 0u;
 

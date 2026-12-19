@@ -182,10 +182,12 @@ uint32_t vcnpm_compute_safe_floor(const VcnPmChipLevels* levels);
 typedef int (*VcnPmCallFn)(void* ctx, uint32_t selector, const void* inBuf,
                            size_t inSize, void* outBuf, size_t* outSize);
 typedef void (*VcnPmCloseFn)(void* ctx);
+typedef int (*VcnPmTempFallbackFn)(void* ctx, int32_t* outMilliC);
 
 typedef struct {
   VcnPmCallFn call;
   VcnPmCloseFn close;
+  VcnPmTempFallbackFn readTempMilliC;
   void* ctx;
   uint32_t pciDeviceId;
   char acceleratorName[128];

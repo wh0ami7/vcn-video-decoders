@@ -20,8 +20,8 @@
       "driverUUID": "5D90FED3BCBF34759F4B8FC00026D3AB",
       "av1": true,
       "vp9": true,
-      "legacy": false,
-      "jpeg": false,
+      "legacy": "untested-on-gpu",
+      "jpeg": "untested-on-gpu",
       "encode": true
     },
     {
@@ -29,10 +29,10 @@
       "product": "15.8.3",
       "name": "Sequoia 15.8.3",
       "driverUUID": "5D90FED3BCBF34759F4B8FC00026D3AB",
-      "av1": "untested-on-gpu",
-      "vp9": "untested-on-gpu",
-      "legacy": false,
-      "jpeg": false,
+      "av1": true,
+      "vp9": true,
+      "legacy": true,
+      "jpeg": "untested-on-gpu",
       "encode": true
     },
     {

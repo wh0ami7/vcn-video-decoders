@@ -15,7 +15,7 @@ typedef struct {
   // H.273 code points; -1 when not given. 2 ("unspecified") is kept as it is
   // and attaches nothing, like any value CoreVideo has no name for.
   int primaries, transfer, matrix;
-  bool has_mdcv, has_cll, has_hdr10plus, has_ambient;
+  bool has_mdcv, has_cll, has_hdr10plus, has_dvrpu, has_ambient;
   // Big-endian, the payload of the HEVC mastering display colour volume SEI
   // (ISO/IEC 23008-2 D.2.28), as kCVImageBufferMasteringDisplayColorVolumeKey
   // takes it: x and y of the primaries in the order green, blue, red, then of
@@ -26,9 +26,14 @@ typedef struct {
   // kCVImageBufferContentLightLevelInfoKey takes it: MaxCLL, MaxFALL (cd/m2).
   uint8_t cll[4];
   // SMPTE ST 2094-40 (HDR10+) ITU-T T.35 dynamic metadata payload (country
-  // code 0xB5 + provider 0x003C + oriented 0x0001 + app payload).
-  uint8_t hdr10plus[256];
+  // code 0xB5 + provider 0x003C + oriented 0x0001 + app payload, up to 512 B).
+  uint8_t hdr10plus[512];
   size_t hdr10plus_len;
+  // Dolby Vision RPU (Profile 10) extracted from AV1 ITU-T T.35 EMDF metadata:
+  // leading 0x19 RPU prefix + emulation-prevention-coded payload bytes, as
+  // kCVImageBufferDolbyVisionRPUDataKey takes it.
+  uint8_t dvrpu[2048];
+  size_t dvrpu_len;
   // ISO/IEC 23008-2 D.2.39 ambient viewing environment (8 bytes big-endian).
   uint8_t ambient[8];
 } VcnColor;
