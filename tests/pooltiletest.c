@@ -2,9 +2,10 @@
 //   1. vcncommon/vtpool.h compatibility checks & portrait AV1 pitch>=height
 //      invariant + VideoToolbox pool fallback;
 //   2. Expanded CopySupportedPropertyDictionary + RealTime / MinBufferCount;
-//   3. AVIF / tiled decode vtable slots (startTileSession @ +0x3C,
-//      decodeTile @ +0x44) in vtav1/AV1VCNDecoder.c against a stand-in
-//      VTTileDecoderSession.
+//   3. The AV1 plug-in offers no tile decode: the tile entries of its class
+//      (startTileSession @ +0x3C, decodeTile @ +0x44) stay empty and no
+//      property says otherwise, so VideoToolbox gives AVIF stills to another
+//      decoder.
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -54,32 +55,6 @@ OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession s,
   (void)st;
   (void)fl;
   (void)img;
-  return noErr;
-}
-
-static int g_tileReqCalls = 0;
-static int g_tileEmitCalls = 0;
-static OSStatus g_lastTileStatus = noErr;
-static bool g_lastTileHadImage = false;
-
-OSStatus VTTileDecoderSessionSetTileDecodeRequirements(
-    VTTileDecoderSession s, CFDictionaryRef req, CFDictionaryRef opt) {
-  (void)s;
-  (void)opt;
-  assert(req != NULL);
-  g_tileReqCalls++;
-  return noErr;
-}
-OSStatus VTTileDecoderSessionEmitDecodedTile(VTTileDecoderSession s,
-                                             VTTileDecoderFrame f, OSStatus st,
-                                             VTDecodeInfoFlags fl,
-                                             CVImageBufferRef img) {
-  (void)s;
-  (void)f;
-  (void)fl;
-  g_tileEmitCalls++;
-  g_lastTileStatus = st;
-  g_lastTileHadImage = (img != NULL);
   return noErr;
 }
 
@@ -238,7 +213,7 @@ static void test_vtpool_invariants(void) {
   CVPixelBufferPoolRelease(portraitPool);
 }
 
-static void test_properties_and_avif_tile_decode(void) {
+static void test_properties_and_no_tile_decode(void) {
   assert(CVPixelBufferCreate(NULL, 64, 64,
                              kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                              NULL, &g_fakePic) == kCVReturnSuccess);
@@ -257,8 +232,13 @@ static void test_properties_and_avif_tile_decode(void) {
   assert(CFDictionaryContainsKey(sup, kVTDecompressionPropertyKey_RealTime));
   assert(CFDictionaryContainsKey(
       sup, kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount));
-  assert(CFDictionaryContainsKey(sup, CFSTR("TileDecoderSupported")));
+  assert(!CFDictionaryContainsKey(sup, CFSTR("TileDecoderSupported")));
   CFRelease(sup);
+  CFTypeRef tiles = NULL;
+  assert(kBaseClass.copyProperty((CMBaseObjectRef)dec,
+                                 CFSTR("TileDecoderSupported"), NULL,
+                                 &tiles) == kVTPropertyNotSupportedErr);
+  assert(tiles == NULL);
 
   // Set/copy RealTime & OutputPoolRequestedMinimumBufferCount.
   assert(kBaseClass.setProperty((CMBaseObjectRef)dec,
@@ -287,49 +267,21 @@ static void test_properties_and_avif_tile_decode(void) {
   assert(CFNumberGetValue(gotMin, kCFNumberSInt32Type, &gotInt) && gotInt == 6);
   CFRelease(gotMin);
 
-  // Start AVIF tile session via vtable slot +0x3C.
-  CMVideoFormatDescriptionRef fmt = NULL;
-  assert(CMVideoFormatDescriptionCreate(NULL, kCMVideoCodecType_AV1, 512, 512,
-                                        NULL, &fmt) == noErr);
-  g_tileReqCalls = 0;
-  g_tileEmitCalls = 0;
-  assert(kDecoderClass.startTileSession(dec, (VTTileDecoderSession)0x5678,
-                                        fmt) == noErr);
-  assert(g_tileReqCalls == 1);
-
-  // Decode a valid tile slice at offset 4, length 8.
-  uint8_t tileBytes[16] = {0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0};
-  CMBlockBufferRef bb = NULL;
-  assert(CMBlockBufferCreateWithMemoryBlock(
-             NULL, tileBytes, sizeof(tileBytes), kCFAllocatorNull, NULL, 0,
-             sizeof(tileBytes), 0, &bb) == noErr);
-  VTDecodeInfoFlags info = 0;
-  assert(kDecoderClass.decodeTile(dec, (VTTileDecoderFrame)0x1, bb, 4, 8, NULL,
-                                  NULL, 0, &info) == noErr);
-  assert(g_tileEmitCalls == 1 && g_lastTileStatus == noErr && g_lastTileHadImage);
-
-  // Out-of-bounds offset/length rejected cleanly before touching decoder.
-  assert(kDecoderClass.decodeTile(dec, (VTTileDecoderFrame)0x2, bb, 12, 8, NULL,
-                                  NULL, 0, &info) == kVTVideoDecoderBadDataErr);
-  assert(g_tileEmitCalls == 1);
-
-  // Invalidate -> subsequent decodeTile refused.
-  assert(kBaseClass.invalidate((CMBaseObjectRef)dec) == noErr);
-  assert(kDecoderClass.decodeTile(dec, (VTTileDecoderFrame)0x3, bb, 4, 8, NULL,
-                                  NULL, 0, &info) == kVTInvalidSessionErr);
-  assert(g_tileEmitCalls == 1);
+  // VideoToolbox (VTTileDecompressionSessionCreate) skips a decoder whose
+  // class has no entry at +0x3C and tries the next one.
+  assert(kDecoderClass.version == 3);
+  assert(kDecoderClass.startTileSession == NULL);
+  assert(kDecoderClass.decodeTile == NULL);
 
   kBaseClass.finalize((CMBaseObjectRef)dec);
   free(dec);
-  CFRelease(bb);
-  CFRelease(fmt);
   CVPixelBufferRelease(g_fakePic);
   g_fakePic = NULL;
 }
 
 int main(void) {
   test_vtpool_invariants();
-  test_properties_and_avif_tile_decode();
+  test_properties_and_no_tile_decode();
   printf("PASS pooltiletest\n");
   return 0;
 }

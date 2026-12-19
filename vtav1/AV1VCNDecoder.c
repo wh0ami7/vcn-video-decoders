@@ -103,12 +103,6 @@ extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession,
                                                  VTVideoDecoderFrame, OSStatus,
                                                  VTDecodeInfoFlags,
                                                  CVImageBufferRef);
-extern OSStatus VTTileDecoderSessionSetTileDecodeRequirements(
-    VTTileDecoderSession, CFDictionaryRef, CFDictionaryRef);
-extern OSStatus VTTileDecoderSessionEmitDecodedTile(VTTileDecoderSession,
-                                                    VTTileDecoderFrame,
-                                                    OSStatus, VTDecodeInfoFlags,
-                                                    CVImageBufferRef);
 
 // ---- decoder instance
 // ----------------------------------------------------------------------
@@ -122,7 +116,6 @@ extern OSStatus VTTileDecoderSessionEmitDecodedTile(VTTileDecoderSession,
 // closed, and emit nothing.
 typedef struct {
   VTVideoDecoderSession session;
-  VTTileDecoderSession tileSession;
   CVPixelBufferPoolRef vtPool;
   bool vtPoolCompatible;
   bool realTime;
@@ -371,10 +364,6 @@ static OSStatus base_copy_property(CMBaseObjectRef obj, CFStringRef key,
   if (CFEqual(
           key,
           kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder)) {
-    *(CFTypeRef*)out = CFRetain(kCFBooleanTrue);
-    return noErr;
-  }
-  if (CFEqual(key, CFSTR("TileDecoderSupported"))) {
     *(CFTypeRef*)out = CFRetain(kCFBooleanTrue);
     return noErr;
   }
@@ -812,7 +801,7 @@ static OSStatus dec_copy_supported_properties(VTVideoDecoderRef dec,
                                               CFDictionaryRef* out) {
   (void)dec;
   if (!out) return kVTParameterErr;
-  *out = vcn_copy_decoder_supported_properties(true);
+  *out = vcn_copy_decoder_supported_properties();
   return *out ? noErr : kVTAllocationFailedErr;
 }
 
@@ -851,107 +840,6 @@ static OSStatus dec_finish_delayed_frames(VTVideoDecoderRef dec) {
   return noErr;
 }
 
-// ---- AVIF / tiled still-image decode (VTVideoDecoderClass version 3) --------
-static OSStatus dec_start_tile_session(VTVideoDecoderRef dec,
-                                       VTTileDecoderSession tileSession,
-                                       CMVideoFormatDescriptionRef fmt) {
-  if (!tileSession || !fmt) return kVTParameterErr;
-  State* s = state_enter(dec);
-  if (!s) return kVTInvalidSessionErr;
-  OSStatus r = start_session(s, NULL, fmt);
-  if (r == noErr) {
-    pthread_mutex_lock(&s->lock);
-    s->tileSession = tileSession;
-    int32_t w = s->width, h = s->height;
-    bool tenBit = s->tenBit;
-    pthread_mutex_unlock(&s->lock);
-    CFDictionaryRef attrs = vcnav1_copy_pixel_buffer_attributes(w, h, tenBit);
-    if (attrs) {
-      VTTileDecoderSessionSetTileDecodeRequirements(tileSession, attrs, NULL);
-      CFRelease(attrs);
-    }
-  }
-  state_release(s);
-  return r;
-}
-
-static OSStatus dec_decode_tile(VTVideoDecoderRef dec,
-                                VTTileDecoderFrame tileFrame,
-                                CMBlockBufferRef tileData, size_t offset,
-                                size_t length, CVPixelBufferRef dstBuffer,
-                                void* tileOriginOrOptions,
-                                VTDecodeFrameFlags flags,
-                                VTDecodeInfoFlags* infoOut) {
-  (void)dstBuffer;
-  (void)tileOriginOrOptions;
-  (void)flags;
-  if (infoOut) *infoOut = 0;
-  if (!tileData || length == 0 || length > kMaxSampleBytes)
-    return kVTParameterErr;
-  size_t totalLen = CMBlockBufferGetDataLength(tileData);
-  if (offset > totalLen || length > totalLen - offset)
-    return kVTVideoDecoderBadDataErr;
-
-  State* s = state_enter(dec);
-  if (!s) return kVTInvalidSessionErr;
-  if (!enter_call(s, true)) {
-    state_release(s);
-    return kVTInvalidSessionErr;
-  }
-
-  uint8_t* copy = NULL;
-  char* ptr = NULL;
-  OSStatus status = noErr;
-  if (CMBlockBufferIsRangeContiguous(tileData, offset, length) &&
-      !CMBlockBufferGetDataPointer(tileData, offset, NULL, NULL, &ptr) && ptr) {
-  } else {
-    copy = malloc(length);
-    if (!copy)
-      status = kVTAllocationFailedErr;
-    else if (CMBlockBufferCopyDataBytes(tileData, offset, length, copy))
-      status = kVTVideoDecoderBadDataErr;
-    ptr = (char*)copy;
-  }
-
-  pthread_mutex_lock(&s->lock);
-  bool invalidated = s->invalidated;
-  VTTileDecoderSession ts = s->tileSession;
-  if (!status && (!s->vcn || !ts)) status = kVTInvalidSessionErr;
-  if (!status &&
-      vcnav1_decode(s->vcn, (const uint8_t*)ptr, length, 0, on_output, s)) {
-    int failure = vcnav1_failure(s->vcn);
-    status = decode_status(failure);
-    if (failure == VCNAV1_FAIL_DEVICE) {
-      pthread_mutex_lock(&s->meta);
-      s->broken = true;
-      pthread_mutex_unlock(&s->meta);
-    }
-  }
-  CVPixelBufferRef out = s->lastFrame;
-  s->lastFrame = NULL;
-  if (!status && out && s->vcn) {
-    VcnColor c;
-    vcnav1_color(s->vcn, &c);
-    vt_color_merge(&c, &c, &s->fmtColor);
-    vt_color_attach(out, &c);
-  }
-  pthread_mutex_unlock(&s->lock);
-  free(copy);
-
-  if (status && out) {
-    CVPixelBufferRelease(out);
-    out = NULL;
-  }
-  if (!invalidated && ts) {
-    VTDecodeInfoFlags emitFlags = out ? 0 : kVTDecodeInfo_FrameDropped;
-    VTTileDecoderSessionEmitDecodedTile(ts, tileFrame, status, emitFlags, out);
-  }
-  if (out) CVPixelBufferRelease(out);
-  leave_call(s);
-  state_release(s);
-  return status;
-}
-
 static const CMBaseClass kBaseClass = {
     .version = 1,
     .derivedStorageSize = sizeof(Storage),
@@ -969,8 +857,10 @@ static const VTVideoDecoderClass kDecoderClass = {
     .copySupportedPropertyDictionary = dec_copy_supported_properties,
     .canAcceptFormatDescription = dec_can_accept_format,
     .finishDelayedFrames = dec_finish_delayed_frames,
-    .startTileSession = dec_start_tile_session,
-    .decodeTile = dec_decode_tile,
+    // No tile entries: VideoToolbox's tile decode hands the decoder the
+    // client's canvas to write each tile into, and this decoder only makes
+    // whole pictures in buffers of its own. Left empty, VideoToolbox does not
+    // pick this decoder for a tile session (AVIF stills) and takes the next.
 };
 
 static const VTVideoDecoderVTable kVTable = {NULL, &kBaseClass, &kDecoderClass};

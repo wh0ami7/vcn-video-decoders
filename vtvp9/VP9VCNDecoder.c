@@ -769,7 +769,7 @@ static OSStatus dec_copy_supported_properties(VTVideoDecoderRef dec,
                                               CFDictionaryRef* out) {
   (void)dec;
   if (!out) return kVTParameterErr;
-  *out = vcn_copy_decoder_supported_properties(false);
+  *out = vcn_copy_decoder_supported_properties();
   return *out ? noErr : kVTAllocationFailedErr;
 }
 

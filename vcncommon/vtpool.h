@@ -104,8 +104,7 @@ static inline CFDictionaryRef vcn_vt_prop_desc(CFStringRef type,
 }
 
 // Builds a standard CopySupportedPropertyDictionary for VCN hardware decoders.
-static inline CFDictionaryRef vcn_copy_decoder_supported_properties(
-    bool supportsTiles) {
+static inline CFDictionaryRef vcn_copy_decoder_supported_properties(void) {
   CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
       NULL, 0, &kCFTypeDictionaryKeyCallBacks,
       &kCFTypeDictionaryValueCallBacks);
@@ -139,9 +138,6 @@ static inline CFDictionaryRef vcn_copy_decoder_supported_properties(
   CFDictionarySetValue(dict, kVTDecompressionPropertyKey_ThreadCount, roNum);
   CFDictionarySetValue(dict, CFSTR("PropagatePerFrameHDRDisplayMetadata"),
                        rwBool);
-  if (supportsTiles) {
-    CFDictionarySetValue(dict, CFSTR("TileDecoderSupported"), roBool);
-  }
 
   CFRelease(roBool);
   CFRelease(rwBool);
