@@ -82,6 +82,9 @@ xcrun clang -arch x86_64 -O1 -g -Wall -Wextra -Werror tests/ftenc_test.c tool/pa
 xcrun clang -arch x86_64 -O1 -g -Wall -Wextra -Werror -fblocks -fsanitize=address,undefined -fno-sanitize-recover=undefined \
   tests/hevc10_test.c tool/patches.c -o $B/obj/hevc10_test
 $B/obj/hevc10_test | tail -1
+xcrun clang -arch x86_64 -O1 -g -Wall -Wextra -Werror -fblocks -fsanitize=address,undefined -fno-sanitize-recover=undefined \
+  tests/widedec_test.c tool/patches.c -o $B/obj/widedec_test
+$B/obj/widedec_test | tail -1
 xcrun clang -arch x86_64 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   tests/async_test.c tool/patches.c -o $B/obj/async_test
 # ASYNC_IMAGES: optional copies of other AppleGVAHEVCEncoder builds whose async pieces are checked too

@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "vcnenc.h"
+#include "vcnenc_h264.h"
 
 // ---- Cleanroom VideoToolbox VTVideoEncoder SPI ------------------------------
 
@@ -146,6 +147,8 @@ typedef struct {
   VcnEncMultiPassPlan multiPassPlan;
   size_t pass2Cursor;
   uint32_t tilesEncoded;
+  // avcC / hvcC from the encoder's parameter sets, made once per encoder
+  CMVideoFormatDescriptionRef h264Format;
   pthread_mutex_t lock;
   dispatch_queue_t queue;
 } VcnVTEncState;
@@ -220,6 +223,40 @@ static CFDictionaryRef vtenc_copy_pixel_buffer_attrs(uint32_t w, uint32_t h,
   return dict;
 }
 
+// H.264 samples as VideoToolbox clients take them: an avcC format
+// description (the SPS and PPS the encoder wrote) and 4-byte length prefixes
+// instead of start codes; parameter sets stay out of the samples.
+static CMVideoFormatDescriptionRef vtenc_h264_format(VcnVTEncState* s) {
+  if (s->h264Format || !s->enc) return s->h264Format;
+  uint8_t a[256], b[256], c[64];
+  size_t an = 0, bn = 0, cn = 0;
+  OSStatus r = -1;
+  if (s->codec == VCNENC_CODEC_H264) {
+    if (vcnenc_h264_parameter_sets(s->enc, a, sizeof(a), &an, c, sizeof(c),
+                                   &cn)) {
+      const uint8_t* sets[2] = {a, c};
+      size_t sizes[2] = {an, cn};
+      r = CMVideoFormatDescriptionCreateFromH264ParameterSets(
+          kCFAllocatorDefault, 2, sets, sizes, 4, &s->h264Format);
+    }
+  } else if (vcnenc_hevc_parameter_sets(s->enc, a, sizeof(a), &an, b, sizeof(b),
+                                        &bn, c, sizeof(c), &cn)) {
+    const uint8_t* sets[3] = {a, b, c};
+    size_t sizes[3] = {an, bn, cn};
+    r = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        kCFAllocatorDefault, 3, sets, sizes, 4, NULL, &s->h264Format);
+  }
+  if (r != noErr) s->h264Format = NULL;
+  return s->h264Format;
+}
+
+static void vtenc_drop_format(VcnVTEncState* s) {
+  if (s->h264Format) {
+    CFRelease(s->h264Format);
+    s->h264Format = NULL;
+  }
+}
+
 static void vtenc_emit_packet(VcnVTEncState* s, const VcnEncPacket* pkt) {
   if (!s || !pkt) return;
   VTEncoderFrameRef frameHandle = (VTEncoderFrameRef)pkt->userContext;
@@ -227,6 +264,55 @@ static void vtenc_emit_packet(VcnVTEncState* s, const VcnEncPacket* pkt) {
   if (pkt->status != VCNENC_OK) {
     VTEncoderSessionEmitEncodedFrame(s->session, frameHandle,
                                      kVTVideoEncoderMalfunctionErr, 0, NULL);
+    return;
+  }
+  // HEVC still images (the tile path) keep the raw bitstream: HEIF takes
+  // its own item configuration
+  if (s->codec == VCNENC_CODEC_H264 || !s->tileMode) {
+    CMVideoFormatDescriptionRef fmt = vtenc_h264_format(s);
+    size_t cap = pkt->bitstreamBytes * 2u + 16u, n = 0;
+    uint8_t* avcc = fmt && pkt->bitstreamData ? malloc(cap) : NULL;
+    if (avcc)
+      n = s->codec == VCNENC_CODEC_H264
+              ? vcnenc_annexb_to_avcc(pkt->bitstreamData, pkt->bitstreamBytes,
+                                      avcc, cap)
+              : vcnenc_annexb_to_hvcc(pkt->bitstreamData, pkt->bitstreamBytes,
+                                      avcc, cap);
+    CMBlockBufferRef bb = NULL;
+    CMSampleBufferRef sbuf = NULL;
+    if (n && CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, avcc, cap,
+                                                kCFAllocatorMalloc, NULL, 0, n,
+                                                0, &bb) == noErr) {
+      avcc = NULL;  // the block buffer frees it
+      CMSampleTimingInfo timing = {
+          .duration = CMTimeMake(pkt->durValue,
+                                 pkt->durTimescale ? pkt->durTimescale : 1),
+          .presentationTimeStamp = CMTimeMake(
+              pkt->ptsValue, pkt->ptsTimescale ? pkt->ptsTimescale : 1),
+          .decodeTimeStamp = kCMTimeInvalid,
+      };
+      if (CMSampleBufferCreateReady(kCFAllocatorDefault, bb, fmt, 1, 1, &timing,
+                                    1, &n, &sbuf) == noErr &&
+          !pkt->isKeyFrame) {
+        CFArrayRef att = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
+        CFMutableDictionaryRef d =
+            att && CFArrayGetCount(att)
+                ? (CFMutableDictionaryRef)CFArrayGetValueAtIndex(att, 0)
+                : NULL;
+        if (d) {
+          CFDictionarySetValue(d, kCMSampleAttachmentKey_NotSync,
+                               kCFBooleanTrue);
+          CFDictionarySetValue(d, kCMSampleAttachmentKey_DependsOnOthers,
+                               kCFBooleanTrue);
+        }
+      }
+      CFRelease(bb);
+    }
+    free(avcc);
+    VTEncoderSessionEmitEncodedFrame(
+        s->session, frameHandle, sbuf ? noErr : kVTVideoEncoderMalfunctionErr,
+        sbuf ? kVTEncodeInfo_Asynchronous : 0, sbuf);
+    if (sbuf) CFRelease(sbuf);
     return;
   }
 
@@ -416,6 +502,7 @@ static void vtenc_base_finalize(CMBaseObjectRef obj) {
     s->multiPassStorage = NULL;
   }
   vcnenc_mp_plan_free(&s->multiPassPlan);
+  vtenc_drop_format(s);
   if (s->queue) dispatch_release(s->queue);
   pthread_mutex_destroy(&s->lock);
   free(s);
@@ -522,6 +609,7 @@ static OSStatus vtenc_prepare_locked(VcnVTEncState* s) {
     vcnenc_destroy(s->enc);
     s->enc = NULL;
   }
+  vtenc_drop_format(s);  // a new encoder may write other parameter sets
   VcnEncStatus st = vcnenc_create(&s->cfg, &s->backend, &s->enc);
   if (st != VCNENC_OK) {
     if (st == VCNENC_ERR_UNSUPPORTED) return kVTParameterErr;

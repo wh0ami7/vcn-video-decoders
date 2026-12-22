@@ -170,14 +170,48 @@ def build_synthetic_vc1_ap():
     return seq_u + ep_u + make_iframe() + skp_u + make_iframe() + skp_u + b"\x00\x00\x01\x0a"
 
 
-def decode_cpu_nv12(fmt_name, stream_bytes):
-    c = av.open(io.BytesIO(stream_bytes), format=fmt_name)
+def decode_rcv_nv12(stream_bytes):
+    """FFmpeg's VC-1 decoder on the frames of an RCV file (SMPTE 421M Annex L), split here as vcnlegacy's
+    decode_legacy splits them: FFmpeg's vc1test demuxer gives up on some valid files (FATE's SMM0005.rcv: a
+    5-byte STRUCT_C field, and InvalidData before its last frame), its decoder does not."""
+    le32 = lambda o: int.from_bytes(stream_bytes[o:o + 4], "little")
+    if len(stream_bytes) < 36 or stream_bytes[3] != 0xC5 or le32(4) < 4:
+        raise ValueError("not an RCV file")
+    csize = le32(4)
+    h, w = le32(8 + csize), le32(12 + csize)
+    ctx = av.CodecContext.create("wmv3", "r")  # simple/main profile, as vc1test names it
+    ctx.extradata = bytes(stream_bytes[8:12])
+    ctx.width, ctx.height = w, h
+    frames, at = [], 32 + csize
+    while at + 8 <= len(stream_bytes):
+        n = le32(at) & 0x00FFFFFF
+        at += 8
+        if at + n > len(stream_bytes):
+            break
+        for f in ctx.decode(av.Packet(stream_bytes[at:at + n])):
+            frames.append(f.to_ndarray(format="nv12").tobytes())
+        at += n
+    for f in ctx.decode(None):
+        frames.append(f.to_ndarray(format="nv12").tobytes())
+    return w, h, frames
+
+
+def decode_cpu_nv12(fmt_name, stream_bytes, path=None):
+    # vc1test (RCV) reads its header with seeks: give it the file
+    c = av.open(path if path else io.BytesIO(stream_bytes), format=fmt_name)
     frames = []
     w = h = 0
-    for f in c.decode(video=0):
-        w, h = f.width, f.height
-        arr = f.to_ndarray(format="nv12")
-        frames.append(arr.tobytes())
+    try:
+        for f in c.decode(video=0):
+            w, h = f.width, f.height
+            arr = f.to_ndarray(format="nv12")
+            frames.append(arr.tobytes())
+    except av.error.InvalidDataError as e:
+        # A stream whose last frame is cut (FATE's SMM0005.rcv announces 24 and holds 23 whole ones): the
+        # pictures before it are the reference, as the ffmpeg command line keeps them.
+        if not frames:
+            raise
+        print(f"  (CPU reference: {len(frames)} pictures, then {type(e).__name__} at the end of the stream)")
     return w, h, frames
 
 
@@ -238,13 +272,14 @@ def run_tool(binary, codec, stream_path, out_path, extra_env=None):
     return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
 
-def verify_codec(name, av_fmt, stream_bytes, run_gpu, bit_exact, workdir):
-    w, h, ref_frames = decode_cpu_nv12(av_fmt, stream_bytes)
-    assert ref_frames, f"{name}: CPU reference decoded 0 frames"
-    ext = {"mpeg2": "m2v", "mpeg4": "m4v", "vc1": "vc1"}[name]
+def verify_codec(name, av_fmt, stream_bytes, run_gpu, bit_exact, workdir, ext=None):
+    ext = ext or {"mpeg2": "m2v", "mpeg4": "m4v", "vc1": "vc1"}[name]
     stream_path = os.path.join(workdir, f"test.{ext}")
     with open(stream_path, "wb") as f:
         f.write(stream_bytes)
+    w, h, ref_frames = (decode_rcv_nv12(stream_bytes) if ext == "rcv"
+                        else decode_cpu_nv12(av_fmt, stream_bytes))
+    assert ref_frames, f"{name}: CPU reference decoded 0 frames"
 
     print(f"=== {name.upper()} ({w}x{h}, {len(ref_frames)} frames, {len(stream_bytes)} B) ===")
     if not run_gpu:
@@ -294,7 +329,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gpu", action="store_true", help="Run live RX 6900 XT GPU decode")
     ap.add_argument("--codecs", default="mpeg2,mpeg4,vc1", help="Comma-separated codecs to verify")
-    ap.add_argument("--vc1", help="Optional custom VC-1 (.vc1/.rcv) clip path")
+    ap.add_argument("--vc1", action="append", default=[],
+                    help="VC-1 clip (.vc1 Advanced profile, .rcv Simple/Main in RCV): repeat for several")
     ap.add_argument("--mpeg2", help="Optional custom MPEG-2 (.m2v) clip path")
     ap.add_argument("--mpeg4", help="Optional custom MPEG-4 (.m4v) clip path")
     ns = ap.parse_args()
@@ -310,12 +346,16 @@ def main():
             m4_bytes = open(ns.mpeg4, "rb").read() if ns.mpeg4 else encode_elementary("mpeg4", 320, 240, 12, 0)
             all_ok &= verify_codec("mpeg4", "m4v", m4_bytes, ns.gpu, bit_exact=False, workdir=wd)
         if "vc1" in wanted:
-            if ns.vc1:
-                vc1_bytes = open(ns.vc1, "rb").read()
-                all_ok &= verify_codec("vc1", "vc1", vc1_bytes, ns.gpu, bit_exact=True, workdir=wd)
-            else:
-                print("=== VC1 ===
-  SKIPPED (pass --vc1 <clip.vc1|.rcv> to verify VC-1)")
+            # VC-1's inverse transform is exact integer arithmetic (SMPTE 421M 8.1.2.2): any conforming decoder
+            # gives the same pictures, so this one is held to bit-exact.
+            for clip in ns.vc1:
+                rcv = clip.lower().endswith(".rcv")
+                vc1_bytes = open(clip, "rb").read()
+                print(f"--- {os.path.basename(clip)}")
+                all_ok &= verify_codec("vc1", "vc1test" if rcv else "vc1", vc1_bytes, ns.gpu, bit_exact=True,
+                                       workdir=wd, ext="rcv" if rcv else "vc1")
+            if not ns.vc1:
+                print("=== VC1 ===\n  SKIPPED (pass --vc1 <clip.vc1|.rcv> to verify VC-1)")
 
     print("\nRESULT:", "ALL LEGACY CHECKS PASSED" if all_ok else "FAILED")
     sys.exit(0 if all_ok else 1)

@@ -282,7 +282,42 @@ static void test_watchdog_and_jpeg_probe(void) {
   vcniokit_close(c);
 }
 
+// The size limits are Linux's own table (amdgpu nv.c), codec by codec.
+static void test_codec_limits(void) {
+  VcnDeviceCaps n21, n10, n24;
+  assert(vcn_device_caps_for_pci(0x73BFu, &n21));
+  assert(vcn_device_caps_for_pci(0x731Fu, &n10));
+  assert(vcn_device_caps_for_pci(0x743Fu, &n24));
+  uint32_t w = 0, h = 0;
+  assert(vcn_codec_max_size(&n21, VCN_CODEC_H264_ENC, &w, &h) && w == 4096 &&
+         h == 4096);
+  assert(vcn_codec_max_size(&n21, VCN_CODEC_HEVC_ENC, &w, &h) && w == 8192 &&
+         h == 4352);
+  assert(vcn_codec_max_size(&n21, VCN_CODEC_AV1_DEC, &w, &h) && w == 8192 &&
+         h == 4352);
+  assert(vcn_codec_max_size(&n21, VCN_CODEC_LEGACY_DEC, &w, &h) && w == 1920 &&
+         h == 1088);
+  assert(vcn_codec_max_size(&n21, VCN_CODEC_JPEG_DEC, &w, &h) && w == 16384 &&
+         h == 16384);
+  assert(vcn_codec_max_size(&n10, VCN_CODEC_HEVC_ENC, &w, &h) && w == 4096 &&
+         h == 4096);
+  assert(!vcn_codec_max_size(&n10, VCN_CODEC_AV1_DEC, &w, &h));
+  VcnScheduler s;
+  VcnLease l;
+  vcn_sched_init(&s, &n21);
+  assert(!vcn_sched_acquire(&s, VCN_CODEC_H264_ENC, 5120, 2880, false, &l));
+  assert(vcn_sched_acquire(&s, VCN_CODEC_HEVC10_ENC, 8192, 4352, false, &l));
+  assert(vcn_sched_acquire(&s, VCN_CODEC_AV1_DEC, 8192, 4352, false, &l) &&
+         l.instance == 0);
+  assert(!vcn_sched_acquire(&s, VCN_CODEC_LEGACY_DEC, 1920, 1092, false, &l));
+  vcn_sched_init(&s, &n24);  // Navi 24: no encode, no AV1
+  assert(!vcn_sched_acquire(&s, VCN_CODEC_H264_ENC, 1280, 720, false, &l));
+  assert(!vcn_sched_acquire(&s, VCN_CODEC_AV1_DEC, 1280, 720, false, &l));
+  assert(vcn_sched_acquire(&s, VCN_CODEC_VP9_DEC, 3840, 2160, false, &l));
+}
+
 int main(void) {
+  test_codec_limits();
   test_scheduler_av1_vcn0_invariant();
   test_ib_builders_and_checksum();
   test_mock_transport_and_guard();

@@ -2,6 +2,24 @@
 
 ## 1.7.0 (not released)
 
+- New fix `widedec` (on by default; `--no-widedec` turns it off): hardware HEVC decode wider than 4096 in
+  `VTDecoderXPCService`, up to 8192x4352. AMDRadeonVADriver2 (15.8.2/15.8.3) checks an HEVC decode context against
+  8192 only for Apple's internal apps and against 4096 for everyone else; the service turns that branch into the 8192
+  check (6 bytes, validated by the driver's UUID and a 20-byte site found once), in decoder services that start and in
+  the ones already running. `status` lists each decoder service; `patch`/`unpatch <pid>` take one.
+  `tests/widedec_test.c` checks the table and this Mac's driver.
+- `watch` no longer lists every process 100 times a second. It sleeps on a kqueue of launch events (`NOTE_FORK` of
+  launchd, and of each process of an app on the llrc list, whose helpers are its own forks) and looks at the process
+  list for 50 ms after a fork and at each full check. The full check runs every `--interval` while something is
+  pending or llrc is on, otherwise every 2 s. Pending work (a service waiting for the HEVC plug-in, a process waiting
+  for its exec) keeps the 10 ms tick, and a fork now ends that wait early instead of after the full 10 ms. Time
+  limits count real time slept. SIGTERM and SIGINT are on the same kqueue, so a stop is immediate. When the kernel
+  refuses the kqueue, or it fails later, the loop goes back to listing every 10 ms and says so in the log. Measured
+  over 15 s idle: 0.35 s of CPU before, 0.05 s after.
+- `watch`: a process that is running but cannot be signalled (`kill` gives `EPERM`) was taken for exited at each
+  full check, then looked at and logged again. It is now kept, so a refused `task_for_pid` is logged once per
+  process (61 lines in 15 s before, 5 after, when run as a normal user).
+
 - New service fix, *llrc* (off by default; `--llrc` or `--llrc=<apps>` turns it on, `--no-llrc` or an install
   without it turns it off): low-latency H.264 on the GPU for the apps on its list. Apps are `chrome`, `discord`,
   `whatsapp` (the default list; each also checks the vendor's Team ID) or code-signing identifiers; an identifier

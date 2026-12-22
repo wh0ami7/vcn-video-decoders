@@ -22,10 +22,6 @@ bool vcn_device_caps_for_pci(uint32_t pciDeviceId, VcnDeviceCaps* out) {
     out->vcn1CodecMask = VCN_CODEC_H264_DEC | VCN_CODEC_HEVC_DEC |
                          VCN_CODEC_VP9_DEC | VCN_CODEC_H264_ENC |
                          VCN_CODEC_HEVC_ENC | VCN_CODEC_HEVC10_ENC;
-    out->maxDecodeWidth = 7680u;
-    out->maxDecodeHeight = 4320u;
-    out->maxEncodeWidth = 7680u;
-    out->maxEncodeHeight = 4320u;
     out->hasUnifiedQueue = true;
     out->hasLlqChannel = true;
     return true;
@@ -44,10 +40,6 @@ bool vcn_device_caps_for_pci(uint32_t pciDeviceId, VcnDeviceCaps* out) {
     out->vcn1CodecMask = VCN_CODEC_H264_DEC | VCN_CODEC_HEVC_DEC |
                          VCN_CODEC_VP9_DEC | VCN_CODEC_H264_ENC |
                          VCN_CODEC_HEVC_ENC | VCN_CODEC_HEVC10_ENC;
-    out->maxDecodeWidth = 7680u;
-    out->maxDecodeHeight = 4320u;
-    out->maxEncodeWidth = 7680u;
-    out->maxEncodeHeight = 4320u;
     out->hasUnifiedQueue = true;
     out->hasLlqChannel = true;
     return true;
@@ -64,12 +56,22 @@ bool vcn_device_caps_for_pci(uint32_t pciDeviceId, VcnDeviceCaps* out) {
                          VCN_CODEC_H264_ENC | VCN_CODEC_HEVC_ENC |
                          VCN_CODEC_HEVC10_ENC;
     out->vcn1CodecMask = 0u;
-    out->maxDecodeWidth = 7680u;
-    out->maxDecodeHeight = 4320u;
-    out->maxEncodeWidth = 7680u;
-    out->maxEncodeHeight = 4320u;
     out->hasUnifiedQueue = true;
     out->hasLlqChannel = true;
+    return true;
+  }
+
+  // Navi 24 (RX 6500 / 6400, VCN 3.0.33): decode only, H.264, HEVC and VP9
+  // (Linux's bg_video_codecs_decode_array; its encode array is empty).
+  if ((pciDeviceId & 0xFFF0u) == 0x7420u || pciDeviceId == 0x743Fu) {
+    out->ipGen = VCN_IP_VCN3;
+    out->family = "Navi 24 (VCN 3.0.33)";
+    out->numInstances = 1u;
+    out->vcn0CodecMask =
+        VCN_CODEC_H264_DEC | VCN_CODEC_HEVC_DEC | VCN_CODEC_VP9_DEC;
+    out->vcn1CodecMask = 0u;
+    out->hasUnifiedQueue = true;
+    out->hasLlqChannel = false;
     return true;
   }
 
@@ -83,16 +85,50 @@ bool vcn_device_caps_for_pci(uint32_t pciDeviceId, VcnDeviceCaps* out) {
                          VCN_CODEC_LEGACY_DEC | VCN_CODEC_H264_ENC |
                          VCN_CODEC_HEVC_ENC | VCN_CODEC_HEVC10_ENC;
     out->vcn1CodecMask = 0u;
-    out->maxDecodeWidth = 4096u;
-    out->maxDecodeHeight = 2304u;
-    out->maxEncodeWidth = 4096u;
-    out->maxEncodeHeight = 2304u;
     out->hasUnifiedQueue = false;
     out->hasLlqChannel = true;
     return true;
   }
 
   return false;
+}
+
+bool vcn_codec_max_size(const VcnDeviceCaps* caps, VcnCodecBit codec,
+                        uint32_t* maxWidth, uint32_t* maxHeight) {
+  if (!caps || !maxWidth || !maxHeight) return false;
+  uint32_t w = 0, h = 0;
+  bool vcn3 = caps->ipGen == VCN_IP_VCN3, vcn2 = caps->ipGen == VCN_IP_VCN2;
+  if (!vcn3 && !vcn2) return false;
+  switch (codec) {
+    case VCN_CODEC_LEGACY_DEC:  // MPEG-2, MPEG-4 part 2, VC-1
+      w = 1920u, h = 1088u;
+      break;
+    case VCN_CODEC_H264_DEC:
+    case VCN_CODEC_H264_ENC:
+      w = 4096u, h = 4096u;
+      break;
+    case VCN_CODEC_HEVC_DEC:
+    case VCN_CODEC_VP9_DEC:
+      w = 8192u, h = 4352u;
+      break;
+    case VCN_CODEC_AV1_DEC:
+      if (vcn3) w = 8192u, h = 4352u;
+      break;
+    case VCN_CODEC_JPEG_DEC:
+      w = h = vcn3 ? 16384u : 8192u;
+      break;
+    case VCN_CODEC_HEVC_ENC:
+    case VCN_CODEC_HEVC10_ENC:
+      if (vcn3)
+        w = 8192u, h = 4352u;
+      else
+        w = h = 4096u;
+      break;
+  }
+  if (!w) return false;
+  *maxWidth = w;
+  *maxHeight = h;
+  return true;
 }
 
 void vcn_sched_init(VcnScheduler* sched, const VcnDeviceCaps* caps) {
@@ -115,9 +151,10 @@ bool vcn_sched_acquire(VcnScheduler* sched, VcnCodecBit codec, uint32_t width,
   if (!sched || !outLease || width == 0 || height == 0) return false;
 
   bool enc = is_encode_codec(codec);
-  uint32_t maxW = enc ? sched->caps.maxEncodeWidth : sched->caps.maxDecodeWidth;
-  uint32_t maxH = enc ? sched->caps.maxEncodeHeight : sched->caps.maxDecodeHeight;
-  if (width > maxW || height > maxH) return false;
+  uint32_t maxW = 0, maxH = 0;
+  if (!vcn_codec_max_size(&sched->caps, codec, &maxW, &maxH) || width > maxW ||
+      height > maxH)
+    return false;
 
   bool ok0 = (sched->caps.vcn0CodecMask & (uint32_t)codec) != 0;
   bool ok1 = sched->caps.numInstances > 1u &&

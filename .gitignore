@@ -36,6 +36,11 @@ build/
 /tools/driveruuid
 /tools/vtchurn
 /tools/vtdiag
+/tools/avdcaps
+/tools/vtbitexact
+# a build that ran under sudo leaves root-owned output; it is moved aside, never deleted
+/*/build.stale-root/
+/*/build.root-*/
 /tools/poollayout
 
 # Encodefix local outputs

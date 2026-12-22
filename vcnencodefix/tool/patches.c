@@ -214,6 +214,25 @@ int is_preset_patched(const uint8_t cur[kPresetLen]) {
          (op == kPresetSpeed || op == kPresetBalance || op == kPresetQuality);
 }
 
+// widedec: read with zword on 15.8.3 (24H241) and checked on the GPU with
+// tools/avdcaps -ctx (5K and 8K HEVC contexts made only on the 8192 path).
+// AMDRadeonVADriver2 is byte-identical on 24H232 and 24H241 (sha256 e09e5dc9).
+static const WidedecBuild kWidedecBuilds[] = {
+    {"15.8.2 (24H232), 15.8.3 (24H241)",
+     "5D90FED3-BCBF-3475-9F4B-8FC00026D3AB",
+     {0x80, 0xbb, 0x78, 0xb3, 0x00, 0x00, 0x01,  // cmp byte [rbx+0B378h], 1
+      0x0f, 0x85, 0x18, 0x01, 0x00, 0x00,        // jne +118h (the 4096 check)
+      0x44, 0x3b, 0x9b, 0x24, 0xb3, 0x00, 0x00}},  // cmp r11d, [rbx+0B324h]
+};
+const uint8_t kWidedecRepl[kWidedecLen] = {0x66, 0x0f, 0x1f,
+                                           0x44, 0x00, 0x00};  // nop word
+const WidedecBuild* widedec_build(const char* uuid) {
+  for (size_t i = 0; i < sizeof(kWidedecBuilds) / sizeof(kWidedecBuilds[0]);
+       i++)
+    if (!strcmp(kWidedecBuilds[i].uuid, uuid)) return &kWidedecBuilds[i];
+  return NULL;
+}
+
 const char* const kWideImage =
     "/System/Library/Video/Plug-Ins/AppleGVAHEVCEncoder.bundle/Contents/MacOS/"
     "AppleGVAHEVCEncoder";

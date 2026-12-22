@@ -16,7 +16,7 @@ TFLAGS=(-arch x86_64 -O1 -g -Wall -Wextra -Werror -Wno-unused-parameter
   -Wno-unused-function -Wno-four-char-constants -Wno-deprecated-declarations
   -fsanitize=address,undefined -fno-sanitize-recover=undefined
   -mmacosx-version-min=13.0)
-CORE=(vcnenc.c ../vcniokit/vcn_sched.c ../vcniokit/vcn_ib.c ../vcniokit/vcniokit.c)
+CORE=(vcnenc.c vcnenc_h264.c vcnenc_hevc.c ../vcniokit/vcn_sched.c ../vcniokit/vcn_ib.c ../vcniokit/vcniokit.c)
 FW=(-framework CoreFoundation -framework CoreMedia -framework CoreVideo
     -framework VideoToolbox -framework IOKit)
 

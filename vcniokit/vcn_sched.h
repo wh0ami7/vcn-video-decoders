@@ -45,10 +45,6 @@ typedef struct {
   uint32_t numInstances;       // 1 or 2 (VCN0, optional VCN1)
   uint32_t vcn0CodecMask;      // codecs supported on VCN0
   uint32_t vcn1CodecMask;      // codecs supported on VCN1 (never includes AV1!)
-  uint32_t maxDecodeWidth;
-  uint32_t maxDecodeHeight;
-  uint32_t maxEncodeWidth;
-  uint32_t maxEncodeHeight;
   bool hasUnifiedQueue;
   bool hasLlqChannel;
 } VcnDeviceCaps;
@@ -66,6 +62,13 @@ typedef struct {
 } VcnLease;
 
 bool vcn_device_caps_for_pci(uint32_t pciDeviceId, VcnDeviceCaps* out);
+
+// The largest picture a codec takes on this generation, Linux's own table
+// (amdgpu nv.c: nv_video_codecs_{de,en}code_array for VCN 2,
+// sc_video_codecs_{de,en}code_array for VCN 3). False for a codec the
+// generation has no limit for (it does not do it).
+bool vcn_codec_max_size(const VcnDeviceCaps* caps, VcnCodecBit codec,
+                        uint32_t* maxWidth, uint32_t* maxHeight);
 void vcn_sched_init(VcnScheduler* sched, const VcnDeviceCaps* caps);
 
 // Acquires an instance + channel for a codec workload.

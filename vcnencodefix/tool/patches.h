@@ -318,3 +318,25 @@ int llrc_parse_apps(const char* list, LlrcAppList* out, char* why,
 // The app a process signed with (id, team) belongs to, or NULL.
 const LlrcApp* llrc_match(const LlrcAppList* l, const char* id,
                           const char* team);
+
+// ---- widedec (AMDRadeonVADriver2, AvdCapability::checkCapabilityList) ----
+// In VTDecoderXPCService. The driver holds an HEVC decode context to 4096 wide
+// (capability +0xB320) unless the client is one of Apple's internal apps
+// (byte +0xB378, set by SetDriverParameter 0xff through signalInternalApp);
+// those get the second limit, +0xB324 = 8192, the engine's own (Linux nv.c:
+// HEVC 8192x4352 on Navi 21). The site is `cmp byte [rbx+0B378h],1; jne
+// <4096 check>; cmp r11d,[rbx+0B324h]`: the jne becomes a 6-byte nop, so every
+// HEVC context takes the 8192 check. Height (4320) and area limits stay.
+enum {
+  kWidedecFindLen = 20,  // the site's bytes, once in the driver's __text
+  kWidedecOff = 7,       // the jne inside them
+  kWidedecLen = 6        // bytes written
+};
+typedef struct {
+  const char* macos;
+  const char* uuid;
+  uint8_t find[kWidedecFindLen];
+} WidedecBuild;
+const WidedecBuild* widedec_build(
+    const char* uuid);  // NULL if the build was not validated
+extern const uint8_t kWidedecRepl[kWidedecLen];

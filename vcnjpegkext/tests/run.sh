@@ -12,7 +12,8 @@
 #      KDK binary (KDK_X6000)
 #
 # 1 and 2 need a baseline JPEG of 640x480 (SAMPLE); without one, it is made with ffmpeg
-# (FFMPEG). 3 to 5 need Apple's KDK for macOS 26.7.3 (25G342) and a copy of Mesa: when they are
+# (FFMPEG), or else with macOS's own sips from the default desktop picture (SIPS_SOURCE).
+# MESA_DIR is a Mesa checkout (its root or src/amd/common) or a flat folder of the files. 3 to 5 need Apple's KDK for macOS 26.7.3 (25G342) and a copy of Mesa: when they are
 # missing those parts are skipped, and the result says so.
 emulate -L zsh
 setopt err_exit no_unset pipe_fail
@@ -22,6 +23,12 @@ KDK_HWLIBS=${KDK_HWLIBS:-$KDK/System/Library/Extensions/AMDRadeonX6000HWServices
 KDK_X6000=${KDK_X6000:-$KDK/System/Library/Extensions/AMDRadeonX6000.kext/Contents/MacOS/AMDRadeonX6000}
 MESA_DIR=${MESA_DIR:-}
 FFMPEG=${FFMPEG:-$(command -v ffmpeg || true)}
+SIPS_SOURCE=${SIPS_SOURCE:-/System/Library/CoreServices/DefaultDesktop.heic}
+# The Mesa file the oracle starts from: in a flat folder, or where a checkout keeps it
+MESA_DEC=
+for d in $MESA_DIR $MESA_DIR/src/amd/common; do
+  [[ -n $MESA_DIR && -f $d/ac_vcn_dec.c ]] && { MESA_DEC=$d/ac_vcn_dec.c; break; }
+done
 [[ -x $B/cmds_test && -x $B/apps_test && -x $B/power_test ]] || { print "run vcnjpegkext/build.sh tests first"; exit 1; }
 fails=0 skips=0
 say() { print -r -- "$1 $2"; [[ $1 == ok ]] || fails=$((fails + 1)); }
@@ -32,6 +39,10 @@ if [[ -z $SAMPLE && -n $FFMPEG ]]; then
   SAMPLE=$B/sample-640x480.jpg
   $FFMPEG -hide_banner -v error -f lavfi -i testsrc=size=640x480:rate=1 -frames:v 1 -pix_fmt yuvj420p \
     -huffman default -q:v 4 -y $SAMPLE
+elif [[ -z $SAMPLE && -f $SIPS_SOURCE ]] && command -v sips > /dev/null; then
+  # ImageIO writes baseline 4:2:0 with standard Huffman tables, the shape the block takes
+  SAMPLE=$B/sample-640x480.jpg
+  sips -s format jpeg -s formatOptions 80 -z 480 640 $SIPS_SOURCE --out $SAMPLE > /dev/null
 fi
 
 print "== 1. unit checks, and 2. the door and the block's power (address and undefined-behaviour sanitizers)"
@@ -46,7 +57,7 @@ if [[ -n $SAMPLE && -f $SAMPLE ]]; then
   grep -v '^PASS ' $B/power_test.txt || true
   print "$(grep -c '^PASS ' $B/power_test.txt) power giveBack checks passed"
 else
-  say FAIL "no 640x480 baseline JPEG: give SAMPLE, or install ffmpeg"
+  say FAIL "no 640x480 baseline JPEG: give SAMPLE, or install ffmpeg (sips found no SIPS_SOURCE)"
 fi
 
 print "== 3. job frame against HWLibs' own command builder"
@@ -70,7 +81,7 @@ else
 fi
 
 print "== 4. decode IB against Mesa's own builder"
-if [[ -n $MESA_DIR && -f $MESA_DIR/ac_vcn_dec.c ]]; then
+if [[ -n $MESA_DEC ]]; then
   python3 -I $HERE/gen_mesa_oracle.py $MESA_DIR $B/mesa_oracle.c > /dev/null
   xcrun clang -std=c11 -arch x86_64 -O1 -Wall -Wno-unused-function -Wno-unused-variable $B/mesa_oracle.c -o $B/mesa_oracle
   for args in "0x8000110000 24704 0x8000210000 768 368640" "0xff12345000 1048448 0xab00110000 2048 2228224" \
@@ -105,7 +116,7 @@ if [[ -n $MESA_DIR && -f $MESA_DIR/ac_vcn_dec.c ]]; then
     fi
   done
 else
-  skip "no copy of Mesa (set MESA_DIR to a folder holding ac_vcn_dec.c and its headers)"
+  skip "no copy of Mesa (set MESA_DIR to a Mesa checkout, or a folder holding ac_vcn_dec.c and its headers)"
 fi
 
 print "== 5. PowerPlay requests against Apple's own kernel code"

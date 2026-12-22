@@ -161,15 +161,18 @@ int main(int argc, char** argv) {
   char err[256] = "";
   int rc = 0;
   void* d = NULL;
-  // FFmpeg's vc1test muxer: frame count and 0xC5, 4, STRUCT_C, height, width,
-  // 12, three more words; then per frame its size (key flag in the top bit),
-  // a timestamp and the data.
-  bool rcv = size > 36 && data[3] == 0xC5 && le32(data + 4) == 4 &&
-             codec == &vcnvc1_codec;
+  // RCV (SMPTE 421M Annex L, FFmpeg's vc1test): frame count and 0xC5, the
+  // size of the STRUCT_C field (4, or more: SMM0005.rcv of FATE has 5, and the
+  // bytes after the first 4 are skipped, as vc1test does), STRUCT_C, height,
+  // width, 12, three more words; then per frame its size (key flag in the top
+  // bit), a timestamp and the data.
+  uint32_t cSize = size > 8 ? le32(data + 4) : 0;
+  bool rcv = size > 32 && data[3] == 0xC5 && cSize >= 4 && cSize <= 64 &&
+             32 + (size_t)cSize <= size && codec == &vcnvc1_codec;
   if (rcv) {
-    uint32_t h = le32(data + 12), w = le32(data + 16);
+    uint32_t h = le32(data + 8 + cSize), w = le32(data + 12 + cSize);
     d = codec->create(data + 8, 4, w, h, err, sizeof(err));
-    size_t at = 36;
+    size_t at = 32 + (size_t)cSize;
     while (d && !rc && at + 8 <= size) {
       uint32_t n = le32(data + at) & 0x00ffffff;
       at += 8;

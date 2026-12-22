@@ -12,6 +12,11 @@
 # Nothing here opens the GPU, loads a kext or changes the system. The programs
 # that do talk to the GPU are listed in tests/README.md and are run by hand.
 # Exit status 0 = every test passed.
+#
+# MESA_DIR=<Mesa checkout> adds a check of the decode message blocks, the
+# encoder's numbers and the unified-queue packets against Mesa's own headers
+# (tests/gen_mesa_layout.py); LINUX_DIR=<Linux tree> adds vcniokit's ring
+# commands against amdgpu_vcn.h. Without MESA_DIR that check is skipped.
 set -u -o pipefail
 cd "${0:A:h}"
 rounds=300
@@ -137,6 +142,38 @@ picture; a VP9 reference more than 2x \
 smaller is refused and a failed frame empties its slots (made-up driver)" sessions
 check "sessiontest notices when those VP9 rules are broken (3 damaged builds)" ./mutants.sh
 check "the installer engine refuses a volume that is not the running system, checks the snapshot it blesses and puts the root back when it is wrong, links the decoders for apps that also encode (made-up volume)" ./enginetest.sh
+mesa_layout() {
+  python3 -I ./gen_mesa_layout.py "${MESA_DIR}" .. "${B}/mesa_layout.c" \
+    "${LINUX_DIR:-}" > /dev/null &&
+    xcrun clang -std=c11 -Wall -Wextra -Werror -I.. "${B}/mesa_layout.c" \
+      -o "${B}/mesa_layout" &&
+    "${B}/mesa_layout" > "${B}/mesa_layout.txt" ||
+    { grep -v '^note ' "${B}/mesa_layout.txt" 2>/dev/null; return 1; }
+}
+mesa_h264() {
+  zsh ./mesa_h264.sh "${MESA_DIR}" > "${B}/mesa_h264.txt" 2>&1 ||
+    { cat "${B}/mesa_h264.txt"; return 1; }
+}
+mesa_hevc() {
+  zsh ./mesa_hevc.sh "${MESA_DIR}" > "${B}/mesa_hevc.txt" 2>&1 ||
+    { cat "${B}/mesa_hevc.txt"; return 1; }
+}
+mesa_vcnenc() {
+  zsh ./mesa_vcnenc.sh "${MESA_DIR}" > "${B}/mesa_vcnenc.txt" 2>&1 ||
+    { cat "${B}/mesa_vcnenc.txt"; return 1; }
+}
+if [[ -n ${MESA_DIR:-} ]]; then
+  check "the decode message blocks, the encoder's numbers and the unified-queue \
+packets equal Mesa's headers${LINUX_DIR:+, the ring commands Linux's amdgpu_vcn.h}" mesa_layout
+  check "the H.264 parameter sets and slice header template equal Mesa's, bit \
+for bit" mesa_h264
+  check "the HEVC VPS, SPS, PPS and slice header template equal Mesa's, bit \
+for bit" mesa_hevc
+  check "every IB the H.264 and HEVC encoder submits equals what Mesa's VCN 3 \
+encoder code submits for the same stream, word for word" mesa_vcnenc
+else
+  echo "skip the message blocks against Mesa (set MESA_DIR to a Mesa checkout)"
+fi
 
 if (( ${#failed} )); then
   echo "FAILED: ${(j:, :)failed}"

@@ -30,7 +30,9 @@ extern "C" {
 
 enum {
   VCNENC_MAX_INFLIGHT = 2,
-  VCNENC_IB_CAPACITY_DW = 512,
+  // A first frame carries the begin task and the encode task; the context
+  // buffer packet alone is 153 dwords.
+  VCNENC_IB_CAPACITY_DW = 1024,
 };
 
 typedef enum {
@@ -79,6 +81,16 @@ typedef struct {
   bool stillImageTileMode;   // HEIC intra-only still-image tile encoding
   VcnEncMultiPassPhase multiPassPhase;
   uint32_t vclkFloor;        // optional PowerPlay floor (10 kHz units)
+  // The encode firmware's interface minor version (VCN 3: 1.x). The session
+  // claims min(this, 30), and from 29 on the per-picture rate control is the
+  // extended packet, as Mesa decides both. 0 = 15, the firmware macOS loads
+  // (AMDRadeonX6000HWLibs aucVcn3v0_Firmware: ENC 1.15).
+  uint32_t fwInterfaceMinor;
+  // Rolling intra refresh instead of periodic key frames: every
+  // intraRefreshFrames pictures refresh all macroblock rows once, a band per
+  // picture, so no picture is much larger than the others (lower latency on a
+  // constant-bitrate link). 0 = off.
+  uint32_t intraRefreshFrames;
 } VcnEncConfig;
 
 typedef struct {
@@ -161,6 +173,32 @@ VcnEncStatus vcnenc_submit_frame(VcnEnc* enc, const VcnEncFrameInput* input);
 VcnEncStatus vcnenc_poll_complete(VcnEnc* enc, VcnEncPacket* outPacket);
 size_t vcnenc_inflight_count(const VcnEnc* enc);
 VcnLease vcnenc_active_lease(const VcnEnc* enc);
+
+// Bytes the encode context buffer needs (the two reconstructed pictures), for
+// the backend that allocates it.
+uint32_t vcnenc_context_buffer_bytes(const VcnEnc* enc);
+
+// The GPU addresses the IBs name, and the H.264 level of the stream.
+typedef struct {
+  uint64_t session, context;
+  uint64_t bitstream[VCNENC_MAX_INFLIGHT], feedback[VCNENC_MAX_INFLIGHT];
+  uint32_t bitstreamBytes, contextBytes;
+  uint8_t level;  // H.264 level_idc or HEVC general_level_idc
+} VcnEncBuffers;
+bool vcnenc_buffers(const VcnEnc* enc, VcnEncBuffers* out);
+
+// H.264: the sequence and picture parameter sets of the stream (NAL units,
+// no start code), for the format description. False for HEVC or when a
+// buffer is too small.
+// HEVC: the VPS, SPS and PPS of the stream (NAL units, no start code), for
+// the hvcC format description. False for H.264 or when a buffer is too small.
+bool vcnenc_hevc_parameter_sets(const VcnEnc* enc, uint8_t* vps, size_t vpsCap,
+                                size_t* vpsLen, uint8_t* sps, size_t spsCap,
+                                size_t* spsLen, uint8_t* pps, size_t ppsCap,
+                                size_t* ppsLen);
+bool vcnenc_h264_parameter_sets(const VcnEnc* enc, uint8_t* sps, size_t spsCap,
+                                size_t* spsLen, uint8_t* pps, size_t ppsCap,
+                                size_t* ppsLen);
 
 #ifdef __cplusplus
 }

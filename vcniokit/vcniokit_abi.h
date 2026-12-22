@@ -130,20 +130,16 @@ enum {
   VCN_ENC_CMD_IB = 0x00000002u,
   VCN_ENC_CMD_FENCE = 0x00000003u,
   VCN_ENC_CMD_TRAP = 0x00000004u,
-  VCN_ENC_CMD_IB_AUTO = 0x00000005u,
-  VCN_ENC_CMD_SEMAPHORE = 0x00000006u,
-  VCN_ENC_CMD_FENCE_WAIT = 0x00000007u,
   VCN_ENC_CMD_REG_WRITE = 0x0000000Bu,
   VCN_ENC_CMD_REG_WAIT = 0x0000000Cu,
 };
 
-// VCN decode KMD command types (amdgpu_vcn.h).
+// VCN decode ring commands (amdgpu_vcn.h): VCN_DEC_KMD_CMD | (cmd << 1) goes
+// to the GPCOM_VCPU_CMD register. Every name here is the kernel's; the encode
+// ring above has only the kernel's commands too (checked by
+// tests/gen_mesa_layout.py with a Linux tree).
 enum {
-  VCN_DEC_KMD_CMD_DATA0 = 0x81000000u,
-  VCN_DEC_KMD_CMD_GPCOM_VCPU_CMD = 0x80000000u,
-  VCN_DEC_KMD_CMD_GPCOM_VCPU_DATA0 = 0x80000001u,
-  VCN_DEC_KMD_CMD_GPCOM_VCPU_DATA1 = 0x80000002u,
-  VCN_DEC_KMD_CMD_REG_RANGE = 0x00000001u,
+  VCN_DEC_KMD_CMD = 0x80000000u,
   VCN_DEC_CMD_FENCE = 0x00000000u,
   VCN_DEC_CMD_TRAP = 0x00000001u,
   VCN_DEC_CMD_WRITE_REG = 0x00000004u,
@@ -158,21 +154,17 @@ enum {
   VCN_IB_TYPE_SIGNATURE = 0x30000002u,
   VCN_ENGINE_TYPE_ENCODE = 0x00000002u,
   VCN_ENGINE_TYPE_DECODE = 0x00000003u,
-  VCN_ENGINE_TYPE_ENCODE_QUEUE = 0x00000004u,
 };
 
-// VCN encode IB session control packet headers (amdgpu_vcn.c).
+// VCN encode IB session control packets, as Linux's ring test sends them
+// (amdgpu_vcn.c, amdgpu_vcn_enc_get_create_msg / _get_destroy_msg). Linux has
+// no other op; the encoder's frame ops are Mesa's (vcnenc/vcnenc_msg.h,
+// RENCODE_IB_OP_*, 0x0100000N), checked by tests/gen_mesa_layout.py.
 enum {
   VCN_ENC_IB_PARAM_SESSION_INFO = 0x00000001u,
   VCN_ENC_IB_PARAM_TASK_INFO = 0x00000002u,
   VCN_ENC_IB_OP_INITIALIZE = 0x08000001u,
   VCN_ENC_IB_OP_CLOSE_SESSION = 0x08000002u,
-  VCN_ENC_IB_OP_ENCODE = 0x08000003u,
-  VCN_ENC_IB_OP_INIT_RC = 0x08000004u,
-  VCN_ENC_IB_OP_INIT_RC_VBV_BUFFER_LEVEL = 0x08000005u,
-  VCN_ENC_IB_OP_SET_SPEED_ENCODING_MODE = 0x08000006u,
-  VCN_ENC_IB_OP_SET_BALANCE_ENCODING_MODE = 0x08000007u,
-  VCN_ENC_IB_OP_SET_QUALITY_ENCODING_MODE = 0x08000008u,
 };
 
 // VCN decode codec message types (vcn_v3_0.c: vcn_v3_0_dec_msg).

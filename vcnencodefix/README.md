@@ -191,8 +191,14 @@ Apps that are open keep the fix until you quit them; the kext stays loaded until
 
 - `sudo ./install.sh --preset balance` (or `quality`): a slower preset with better quality per bit than `speed`.
   The default `speed` is the one measured above; the others were not measured.
-- `sudo ./install.sh --no-wide`, `--no-preset`, `--no-async`, `--no-cc` or `--no-hevc10`: install with that service fix off (they
-  combine).
+- `sudo ./install.sh --no-wide`, `--no-preset`, `--no-async`, `--no-cc`, `--no-hevc10` or `--no-widedec`: install with that
+  service fix off (they combine).
+- `widedec` (on by default, macOS 15.8.2/15.8.3): hardware HEVC *decode* wider than 4096, up to the video engine's 8192x4352
+  (Linux `nv.c`, Navi 21). AMDRadeonVADriver2 keeps that limit for Apple's internal apps only
+  (`AvdCapability::checkCapabilityList` checks the 8192 limit only when `signalInternalApp` set its flag, otherwise 4096), so
+  AppleGVA refuses a 5K or 8K HEVC stream ("Couldn't set the stream resolution", -12907) and it decodes on the CPU. The service
+  turns that one branch (6 bytes) into the 8192 check in every `VTDecoderXPCService`; the height and area limits stay.
+  `tools/diag/bitexact.py` compares 5K and 8K HEVC (8- and 10-bit) decoded on the GPU with FFmpeg's decode, picture by picture.
 - `sudo ./install.sh --llrc` or `--llrc=<apps>`: also low-latency H.264 for those apps (off by default; see the next
   section). `install.sh` keeps only the options of its last run, so give your other options again each time.
 - One process only: `sudo /usr/local/libexec/vcnencodefix unpatch <pid>` puts Apple's bytes back in that

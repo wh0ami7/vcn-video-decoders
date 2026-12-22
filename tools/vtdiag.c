@@ -1,6 +1,6 @@
 // vtdiag: what VideoToolbox gives each codec on this Mac, and whether it works.
 //
-//   vtdiag [-q] [-psnr10]
+//   vtdiag [-q] [-psnr10] [-xpc]
 //
 // Lists the hardware decoders VideoToolbox knows, opens a hardware decoder session
 // for H.264 and AV1, runs short hardware encodes (H.264 and HEVC, 8-bit up to
@@ -206,8 +206,11 @@ static void enc_cb(void* r, void* f, OSStatus st, VTEncodeInfoFlags fl,
 // value in the high bits of 16.
 static void fill(CVPixelBufferRef pb, int i, int ten) {
   CVPixelBufferLockBaseAddress(pb, 0);
-  for (size_t p = 0; p < CVPixelBufferGetPlaneCount(pb); p++) {
-    size_t w = CVPixelBufferGetWidthOfPlane(pb, p),
+  size_t planes = CVPixelBufferGetPlaneCount(pb);
+  for (size_t p = 0; p < planes; p++) {
+    // A bi-planar chroma plane holds Cb and Cr side by side: its width is in
+    // pairs, so each row has twice as many samples to fill.
+    size_t w = CVPixelBufferGetWidthOfPlane(pb, p) * (planes == 2 && p ? 2 : 1),
            h = CVPixelBufferGetHeightOfPlane(pb, p),
            bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, p);
     uint8_t* base = CVPixelBufferGetBaseAddressOfPlane(pb, p);
@@ -215,11 +218,16 @@ static void fill(CVPixelBufferRef pb, int i, int ten) {
       for (size_t x = 0; x < w; x++) {
         unsigned v = (unsigned)((x * 3 + y * 2 + (size_t)i * 8 + p * 97) & 0x3ff);
         if (ten) {
-          ((uint16_t*)(base + y * bpr))[x] = (uint16_t)((64 + v % 880) << 6);
+          // A smooth ramp with steps of 3/8 of a code, inside the video range
+          // (64..889): it needs all 10 bits, and has no sharp edge for the
+          // encoder's rate control to spend the comparison on.
+          size_t px = p ? x / 2 : x;
+          ((uint16_t*)(base + y * bpr))[x] =
+              (uint16_t)((64 + (px + y) * 3 / 8 + (size_t)i * 4 + p * 40) << 6);
         } else if (p == 0) {
           base[y * bpr + x] = (uint8_t)(32 + (v >> 2) % 190);
         } else {
-          base[y * bpr + x * 1] = (uint8_t)(64 + (v >> 3));
+          base[y * bpr + x] = (uint8_t)(64 + (v >> 3));
         }
       }
     }
@@ -245,6 +253,71 @@ static VTCompressionSessionRef open_enc(CMVideoCodecType codec, int w, int h,
                                    &s);
   CFRelease(spec);
   return s;
+}
+
+// Decodes what encode() made with a hardware decoder required: the stream's
+// own size and profile, so a decoder that macOS advertises only up to a lower
+// level (IOGVAHEVCDecodeCapabilities: 153, level 5.1) is tried at 5K and 8K
+// too, where the video engine goes up to 8192x4352 (Linux nv.c, level 6.2).
+typedef struct {
+  int frames, err;
+} Back;
+
+static void back_cb(void* r, void* f, OSStatus st, VTDecodeInfoFlags fl,
+                    CVImageBufferRef img, CMTime pts, CMTime dur) {
+  (void)f, (void)fl, (void)pts, (void)dur;
+  Back* b = r;
+  if (st || !img)
+    b->err++;
+  else
+    b->frames++;
+}
+
+static void decode_back(const char* name, int w, int h, const Enc* e) {
+  CMFormatDescriptionRef fd = CMSampleBufferGetFormatDescription(e->out[0]);
+  CFMutableDictionaryRef spec = dict();
+  CFDictionarySetValue(
+      spec, kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+      kCFBooleanTrue);
+  Back b = {0, 0};
+  VTDecompressionOutputCallbackRecord cb = {back_cb, &b};
+  VTDecompressionSessionRef ds = NULL;
+  OSStatus st = VTDecompressionSessionCreate(
+      NULL, (CMVideoFormatDescriptionRef)fd, spec, NULL, &cb, &ds);
+  if (st == -12907 && w > 4096 && !strcmp(name, "HEVC")) {
+    // kVTCouldNotCreateInstanceErr: AppleGVA logs "Couldn't set the stream
+    // resolution". AMDRadeonVADriver2 holds HEVC decode to 4096 wide unless
+    // the client is an internal app (SetDriverParameter 0xff, see
+    // tools/avdcaps.c); the video engine itself does 8192x4352. A limit of
+    // macOS, not a regression: reported, not counted as a failure.
+    if (!gQuiet)
+      printf("limit   decode HEVC  %dx%d: refused by the AMD driver (HEVC "
+             "decode wider than 4096 is for Apple's internal apps; the engine "
+             "does 8192x4352)\n",
+             w, h);
+    CFRelease(spec);
+    return;
+  }
+  if (st || !ds) {
+    say(0, "decode  %-5s %dx%d: hardware session refused (%d)", name, w, h,
+        (int)st);
+    CFRelease(spec);
+    return;
+  }
+  CFRelease(spec);
+  CFTypeRef hw = NULL;
+  VTSessionCopyProperty(
+      ds, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+      NULL, &hw);
+  for (int i = 0; i < kFrames; i++)
+    VTDecompressionSessionDecodeFrame(ds, e->out[i], 0, NULL, NULL);
+  VTDecompressionSessionWaitForAsynchronousFrames(ds);
+  say(hw == kCFBooleanTrue && b.frames == kFrames && !b.err,
+      "decode  %-5s %dx%d: hardware=%s frames %d/%d, errors %d", name, w, h,
+      hw == kCFBooleanTrue ? "yes" : "no", b.frames, kFrames, b.err);
+  if (hw) CFRelease(hw);
+  VTDecompressionSessionInvalidate(ds);
+  CFRelease(ds);
 }
 
 static void encode(CMVideoCodecType codec, const char* name, int w, int h,
@@ -282,6 +355,7 @@ static void encode(CMVideoCodecType codec, const char* name, int w, int h,
   say(ok, "encode  %-5s %dx%d%s: %s hardware=%s frames %d/%d", name, w, h,
       ten ? " 10-bit" : "", ib[0] ? ib : "?", hw == kCFBooleanTrue ? "yes" : "no",
       e.got, kFrames);
+  if (ok) decode_back(name, w, h, &e);
   for (int i = 0; i < e.got && i < kFrames; i++) CFRelease(e.out[i]);
   if (hw) CFRelease(hw);
   if (id) CFRelease(id);
@@ -295,6 +369,7 @@ typedef struct {
   CVPixelBufferRef src[kFrames];
   double sse[3];
   double n[3];
+  double fine, samples;  // decoded samples whose two low bits are set
   int frames, err;
   int next;
 } Dec;
@@ -333,6 +408,8 @@ static void dec_cb(void* r, void* f, OSStatus st, VTDecodeInfoFlags fl,
         double diff = (double)(pa[x] >> 6) - (double)(pb2[x] >> 6);
         d->sse[p] += diff * diff;
         d->n[p] += 1;
+        d->fine += (pb2[x] >> 6) & 3 ? 1 : 0;
+        d->samples += 1;
       }
     }
   }
@@ -401,10 +478,13 @@ static void psnr10(void) {
         VTDecompressionSessionDecodeFrame(ds, e.out[i], 0, NULL, NULL);
       VTDecompressionSessionWaitForAsynchronousFrames(ds);
       double y = psnr(d.sse[0], d.n[0]), c = psnr(d.sse[1], d.n[1]);
-      say(d.frames == kFrames && !d.err && y >= 40 && c >= 40,
+      // A picture that went through 8 bits anywhere has no low bits left; a
+      // real 10-bit one has them set in about three samples of four.
+      double fine = d.samples > 0 ? d.fine / d.samples : 0;
+      say(d.frames == kFrames && !d.err && y >= 45 && c >= 45 && fine >= 0.5,
           "psnr10  Main10 1280x720: %d frames decoded, Y %.1f dB, CbCr %.1f dB "
-          "(need 40+)",
-          d.frames, y, c);
+          "(need 45+), 10-bit samples %.0f%% (need 50+)",
+          d.frames, y, c, fine * 100);
       VTDecompressionSessionInvalidate(ds);
       CFRelease(ds);
     }

@@ -22,9 +22,22 @@ clang "${CF[@]}" -I../vcncommon probe_ctx.c ../vcncommon/vcndriver.c \
   -framework CoreFoundation -framework IOKit -o probe_ctx
 clang "${CF[@]}" -I../vcncommon ../tools/driveruuid.c ../vcncommon/vcndriver.c \
   -framework CoreFoundation -framework IOKit -o ../tools/driveruuid
+# avdcaps prints the driver's per-codec size limits (and, with -ctx, makes and
+# deletes HEVC contexts); it sends no decode command.
+clang "${CF[@]}" -I../vcncommon ../tools/avdcaps.c ../vcncommon/vcndriver.c \
+  ../vcncommon/vcnsession.c -framework CoreFoundation -framework IOKit \
+  -framework IOSurface -framework CoreVideo -o ../tools/avdcaps
+# vtdiag: every decoder and encoder VideoToolbox offers, used through the
+# public API (tools/vtdiag.c).
+clang "${CF[@]}" ../tools/vtdiag.c -framework CoreFoundation -framework CoreMedia \
+  -framework CoreVideo -framework VideoToolbox -o ../tools/vtdiag
+# vtbitexact: hardware H.264 / HEVC encode, then hardware decode with one MD5
+# per picture, for tools/diag/bitexact.py.
+clang "${CF[@]}" ../tools/vtbitexact.c -framework CoreFoundation -framework CoreMedia \
+  -framework CoreVideo -framework VideoToolbox -o ../tools/vtbitexact
 # vtchurn opens many AV1 or VP9 sessions in one process and counts its ports and
 # IOKit connections. Every session decodes: it can hang the GPU like vtav1test.
 clang "${CF[@]}" ../tools/vtchurn.c -framework CoreFoundation -framework CoreMedia \
   -framework CoreVideo -framework VideoToolbox -o ../tools/vtchurn
-codesign -f -s - decode_ivf ../vtav1/vtav1test probe_ctx ../tools/driveruuid ../tools/vtchurn
-echo "built decode_ivf, probe_ctx, ../tools/driveruuid, ../tools/vtchurn and ../vtav1/vtav1test"
+codesign -f -s - decode_ivf ../vtav1/vtav1test probe_ctx ../tools/driveruuid ../tools/vtchurn ../tools/avdcaps ../tools/vtdiag ../tools/vtbitexact
+echo "built decode_ivf, probe_ctx, ../tools/driveruuid, ../tools/avdcaps, ../tools/vtdiag, ../tools/vtchurn and ../vtav1/vtav1test"

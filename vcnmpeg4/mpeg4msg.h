@@ -15,6 +15,11 @@ enum {
   VCN_MPEG4_QUARTER_SAMPLE = 1u << 5,
   VCN_MPEG4_COMPLEXITY_ESTIMATION_DISABLE = 1u << 6,
   VCN_MPEG4_RESYNC_MARKER_DISABLE = 1u << 7,
+  // Not sent: mpeg4parse.c refuses data-partitioned streams (and with them
+  // reversible VLC) until the firmware's handling of them is checked on a GPU.
+  // Named so that tests/gen_mesa_layout.py pins their place in the word.
+  VCN_MPEG4_DATA_PARTITIONED = 1u << 8,
+  VCN_MPEG4_REVERSIBLE_VLC = 1u << 9,
 };
 
 typedef struct {

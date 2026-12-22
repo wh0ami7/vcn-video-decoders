@@ -11,11 +11,34 @@ Taken from the Mesa files as they are, by position, never retyped:
   amd_family.h   enum vcn_version
   addrtypes.h    the swizzle mode enums
 Only the surrounding types (the few fields the function reads) are written here.
-The Mesa files are not part of this project: <mesa dir> holds copies fetched from Mesa's repository."""
-import re, sys
+The Mesa files are not part of this project: <mesa dir> is a Mesa checkout (its root or any folder
+inside it; addrtypes.h is then taken from src/amd/addrlib/inc) or a flat folder of copies."""
+import os, re, sys
 
 mesa, out = sys.argv[1], sys.argv[2]
-rd = lambda n: open("%s/%s" % (mesa, n)).read()
+
+
+def mesa_root(d):
+    p = os.path.abspath(d)
+    while True:
+        if os.path.isdir(os.path.join(p, "src", "amd", "common")):
+            return p
+        if os.path.dirname(p) == p:
+            return None
+        p = os.path.dirname(p)
+
+
+root = mesa_root(mesa)
+dirs = [mesa] + ([os.path.join(root, s) for s in ("src/amd/common", "src/amd/addrlib/inc")] if root else [])
+
+
+def rd(n):
+    for d in dirs:
+        f = os.path.join(d, n)
+        if os.path.isfile(f):
+            return open(f).read()
+    sys.exit("gen_mesa_oracle: %s is in none of %s" % (n, ", ".join(dirs)))
+
 
 c = rd("ac_vcn_dec.c")
 a = c.index("#define RDECODE_JPEG_VER_1")

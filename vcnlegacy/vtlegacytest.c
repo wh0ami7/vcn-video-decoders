@@ -425,16 +425,20 @@ int main(int argc, char** argv) {
   } else if (!strcmp(argv[1], "vc1")) {
     Vc1Parser p;
     vc1_parser_init(&p);
-    if (size > 36 && data[3] == 0xC5 && le32(data + 4) == 4) {
-      // .rcv: the header bytes go in a strf atom (a 40-byte BITMAPINFOHEADER,
-      // then the codec private data), each frame is one sample.
+    // .rcv (SMPTE 421M Annex L): the STRUCT_C field is 4 bytes or more (FATE's
+    // SMM0005.rcv has 5; vc1test keeps the first 4 and skips the rest).
+    uint32_t cSize = size > 8 ? le32(data + 4) : 0;
+    if (size > 32 && data[3] == 0xC5 && cSize >= 4 && cSize <= 64 &&
+        32 + (size_t)cSize <= size) {
+      // The header bytes go in a strf atom (a 40-byte BITMAPINFOHEADER, then
+      // the codec private data), each frame is one sample.
       uint8_t strf[44] = {0};
       memcpy(strf + 40, data + 8, 4);
-      cut.height = le32(data + 12);
-      cut.width = le32(data + 16);
+      cut.height = le32(data + 8 + cSize);
+      cut.width = le32(data + 12 + cSize);
       r = vc1_parse_struct_c(&p, data + 8, 4, cut.width, cut.height);
       perr = r ? p.err : "";
-      for (size_t at = 36; !r && at + 8 <= size;) {
+      for (size_t at = 32 + (size_t)cSize; !r && at + 8 <= size;) {
         uint32_t n = le32(data + at) & 0x00ffffff;
         at += 8;
         if (at + n > size) break;
