@@ -505,7 +505,9 @@ static OSStatus start_session(State* s, VTVideoDecoderSession session,
   }
   int32_t maxW = width > 4096 ? width : 4096,
           maxH = height > 2304 ? height : 2304;
-  if (width > 8192 || height > 4352) {
+  // Over the driver's AV1 limit: unsupported, so VideoToolbox picks another
+  // decoder instead of failing in CreateContexts.
+  if (width > VCNAV1_MAX_WIDTH || height > VCNAV1_MAX_HEIGHT) {
     if (av1C) CFRelease(av1C);
     return kVTVideoDecoderUnsupportedDataFormatErr;
   }

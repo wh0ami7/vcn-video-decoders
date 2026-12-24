@@ -238,7 +238,8 @@ static int parse_int_arg(const char* text, int minimum, int* out) {
 static int usage(void) {
   fprintf(stderr,
           "usage: decode_vp9 file [reference] [-v] [-n frames] [-b] [-png "
-          "dir every]\n"
+          "dir every] [-max WxH]\n"
+          "-max: session size (default 4096x2304, up to 8192x4320)\n"
           "Reaches the GPU only with VCNVP9_SESSION=vp9 and "
           "VCNVP9_ALLOW_GPU=yes-i-know-it-can-hang.\n");
   return 1;
@@ -247,6 +248,7 @@ static int usage(void) {
 int main(int argc, char** argv) {
   const char *path = NULL, *ref = NULL;
   int limit = 0, exit_code = 1;
+  int maxW = 4096, maxH = 2304;
   Ctx c = {0};
   Container f = {0};
   VcnVP9* d = NULL;
@@ -260,6 +262,14 @@ int main(int argc, char** argv) {
     } else if (!strcmp(argv[i], "-n")) {
       if (++i >= argc || parse_int_arg(argv[i], 0, &limit)) {
         fprintf(stderr, "-n requires a non-negative frame count\n");
+        return 1;
+      }
+    } else if (!strcmp(argv[i], "-max")) {
+      if (++i >= argc || sscanf(argv[i], "%dx%d", &maxW, &maxH) != 2 ||
+          maxW < 1 || maxH < 1 || maxW > VCNVP9_MAX_WIDTH ||
+          maxH > VCNVP9_MAX_HEIGHT) {
+        fprintf(stderr, "-max requires WxH up to %dx%d\n", VCNVP9_MAX_WIDTH,
+                VCNVP9_MAX_HEIGHT);
         return 1;
       }
     } else if (!strcmp(argv[i], "-png")) {
@@ -290,7 +300,7 @@ int main(int argc, char** argv) {
   }
   char err[256] = {0};
   double start_fp = footprint_mb();
-  d = vcnvp9_create(4096, 2304, err, sizeof(err));
+  d = vcnvp9_create((uint32_t)maxW, (uint32_t)maxH, err, sizeof(err));
   if (!d) {
     fprintf(stderr, "create: %s\n", err);
     goto done;

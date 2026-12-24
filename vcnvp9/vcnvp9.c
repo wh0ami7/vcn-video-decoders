@@ -669,8 +669,10 @@ VcnVP9* vcnvp9_create(uint32_t maxWidth, uint32_t maxHeight, char* err,
   d->frame = calloc(1, FRAME_BYTES);
   d->bsinfo = calloc(1, BSINFO_BYTES);
   if (!d->seq || !d->frame || !d->bsinfo) FAIL("out of memory");
-  // The driver takes width * height * 60 in 32 bits, and not 0.
-  if (!maxWidth || !maxHeight || maxWidth > 8192 || maxHeight > 4352)
+  // The driver takes width * height * 60 in 32 bits, and not 0; above its AV1
+  // limit CreateContexts fails, and above 8192 x 4320 the DPB is too small.
+  if (!maxWidth || !maxHeight || maxWidth > VCNVP9_MAX_WIDTH ||
+      maxHeight > VCNVP9_MAX_HEIGHT)
     FAIL("session size %ux%u out of range", maxWidth, maxHeight);
   // No path to the GPU unless asked for: either under the dry run's debugger,
   // which stops the submission, or with the explicit switch. VCNVP9_SESSION=av1

@@ -30,6 +30,11 @@ CFDictionaryRef vcnvp9_copy_pixel_buffer_attributes(uint32_t w, uint32_t h,
 // Decode targets are IOSurfaces other processes can look up by ID
 // (kIOSurfaceIsGlobal), for a client that asked for them: vcncommon/vtglobal.h.
 void vcnvp9_set_global_surfaces(VcnVP9* d, bool on);
+// The largest session: VP9 runs on the driver's AV1 context, which opens up to
+// 8192 x 4320 (GetContextParameter 0xb, tools/avdcaps), the size Mesa gives the
+// VP9 DPB on VCN 2 and later (hook_dpb_size).
+enum { VCNVP9_MAX_WIDTH = 8192, VCNVP9_MAX_HEIGHT = 4320 };
+
 VcnVP9* vcnvp9_create(uint32_t maxWidth, uint32_t maxHeight, char* err,
                       size_t errLen);
 // Closes the session and everything it holds of the driver. A session whose

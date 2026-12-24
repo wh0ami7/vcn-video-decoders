@@ -69,6 +69,26 @@ signs Resolve again ad hoc. Profiles 1 and 3, 12-bit streams and Resolve builds 
 know keep Resolve's own decoder. Checked in RyzenStatus with Resolve Studio 21.2.0 on Tahoe
 26.7.3. Details: `vcnresolve/README.md`.
 
+## 1.6.0-rc4: VP9 up to 8K, a clean AV1 refusal above 4320 lines
+
+- VP9 now decodes up to 8192x4320 (was 4096x2304). The session is the stream's own size, at least 4096x2304, as
+  the AV1 plug-in's. The limit is the driver's own for the AV1 context VP9 runs on (GetContextParameter 0xb,
+  `tools/avdcaps`: 8192 wide, 4320 tall), the size Mesa gives the VP9 DPB on VCN 2 and later; the engine itself
+  goes to 8192x4352 (Linux `nv.c`). `decode_vp9 -max WxH` opens a session of that size.
+- AV1 and VP9 streams taller than 4320 lines are declined when the session is made
+  (`kVTVideoDecoderUnsupportedDataFormatErr`), so VideoToolbox picks a software decoder. Before, the AV1 plug-in
+  took them up to 4352 lines and the driver then refused the context, which VideoToolbox reported as
+  `kVTVideoDecoderNotAvailableNowErr` (-12913) with no fallback.
+
+Checked on the RX 6900 XT (15.8.3 24H241) with `tools/diag/decode.py --built` against PyAV: VP9 7680x4320,
+8192x4320 and 4096x4320 bit-exact; AV1 4096x4320 bit-exact; VP9 and AV1 4096x4352 declined; every stream in
+`tests/media` as before. `tests/run.sh`: all 25 tests pass.
+
+Installed and rebooted (all six plug-ins and VCNVTLoader from this build): Apple H.264 720p-4K and HEVC 720p-8K
+(8 and 10-bit, 5K/8K through VCNEncodeFix `widedec`) bit-exact against FFmpeg; JPEG 4:2:0/4:2:2 up to 4K max
+difference 1; MPEG-2/MPEG-4 within the engine's IDCT rounding (2/3); VC-1 8 of 9 FATE streams bit-exact
+(SMM0005 B-pictures still differ); every codec measured on the GPU (`tools/diag/hwusage.py`).
+
 ## Decoders 0.5.3: AVIF stills and HDR10+
 
 - **AVIF.** ImageIO and CMPhoto decode every AVIF still, grid or not, through a VideoToolbox

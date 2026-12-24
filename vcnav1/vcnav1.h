@@ -19,6 +19,12 @@ typedef struct VcnAV1 VcnAV1;
 typedef void (*VcnAV1OutputFn)(void* ctx, CVPixelBufferRef frame,
                                const AV1Parser* p, int64_t userTag);
 
+// The largest session AMDRadeonVADriver2 opens for AV1 on VCN 3: its own
+// limit (GetContextParameter 0xb, tools/avdcaps: widest 8192, tallest 4320),
+// under the engine's 8192 x 4352 (Linux nv.c). Mesa sizes the AV1 and VP9 DPB
+// for 8192 x 4320 as well.
+enum { VCNAV1_MAX_WIDTH = 8192, VCNAV1_MAX_HEIGHT = 4320 };
+
 VcnAV1* vcnav1_create(uint32_t maxWidth, uint32_t maxHeight, char* err,
                       size_t errLen);
 // Closes the session and everything it holds of the driver. A session whose

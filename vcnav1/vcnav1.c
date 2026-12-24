@@ -504,8 +504,10 @@ VcnAV1* vcnav1_create(uint32_t maxWidth, uint32_t maxHeight, char* err,
     return NULL;                                           \
   } while (0)
   if (!d->seq || !d->frame || !d->bsinfo) FAIL("out of memory");
-  // The driver takes width * height * 60 in 32 bits, and not 0.
-  if (!maxWidth || !maxHeight || maxWidth > 8192 || maxHeight > 4352)
+  // The driver takes width * height * 60 in 32 bits, and not 0; above its AV1
+  // limit CreateContexts fails.
+  if (!maxWidth || !maxHeight || maxWidth > VCNAV1_MAX_WIDTH ||
+      maxHeight > VCNAV1_MAX_HEIGHT)
     FAIL("session size %ux%u out of range", maxWidth, maxHeight);
   // Match submit() and the VP9 create gate: do not open the accelerator until
   // the process opts in (plugin sets vcnav1_gpu_armed; tools set the env).

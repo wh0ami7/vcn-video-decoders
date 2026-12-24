@@ -147,9 +147,11 @@ typedef struct {
 // decodes.
 #define MAX_QUEUED 4
 
-// What has been tested on the GPU so far. Nothing has exercised 8K with VP9.
-#define MAX_WIDTH 4096
-#define MAX_HEIGHT 2304
+// A session is at least this size, as the AV1 plug-in's: a stream may grow up
+// to it on a key frame without a new session. Larger streams get a session
+// their own size, up to VCNVP9_MAX_WIDTH x VCNVP9_MAX_HEIGHT.
+#define MIN_SESSION_WIDTH 4096
+#define MIN_SESSION_HEIGHT 2304
 
 static os_log_t logger(void) {
   static os_log_t l;
@@ -423,8 +425,11 @@ static OSStatus start_session(State* s, VTVideoDecoderSession session,
   pthread_mutex_unlock(&s->lock);
   int32_t width = dim.width, height = dim.height;
   bool tenBit = false;
-  if (width > MAX_WIDTH || height > MAX_HEIGHT)
+  if (width > VCNVP9_MAX_WIDTH || height > VCNVP9_MAX_HEIGHT)
     return kVTVideoDecoderUnsupportedDataFormatErr;
+  uint32_t maxW = width > MIN_SESSION_WIDTH ? (uint32_t)width : MIN_SESSION_WIDTH,
+           maxH = height > MIN_SESSION_HEIGHT ? (uint32_t)height
+                                              : MIN_SESSION_HEIGHT;
 
   CFDataRef vpcC = copy_vpcC(fmt);
   // The container first: the bitstream has no transfer function, and the
@@ -452,7 +457,7 @@ static OSStatus start_session(State* s, VTVideoDecoderSession session,
 
   char err[256] = "";
   __atomic_store_n(&vcnvp9_gpu_armed, 1, __ATOMIC_RELAXED);
-  VcnVP9* vcn = vcnvp9_create(MAX_WIDTH, MAX_HEIGHT, err, sizeof(err));
+  VcnVP9* vcn = vcnvp9_create(maxW, maxH, err, sizeof(err));
   if (!vcn) {
     os_log_error(logger(), "vcnvp9_create: %{public}s", err);
     return kVTVideoDecoderNotAvailableNowErr;
