@@ -42,6 +42,7 @@ struct VcnEnc {
   uint64_t contextBufAddr;
   uint64_t bitstreamBufAddr[VCNENC_MAX_INFLIGHT];
   uint64_t feedbackBufAddr[VCNENC_MAX_INFLIGHT];
+  uint64_t statsBufAddr[VCNENC_MAX_INFLIGHT];
   uint32_t bitstreamBufBytes;
 
   uint32_t frameIndex;
@@ -556,12 +557,28 @@ static void intra_refresh(Ib* ib, const VcnEnc* enc, bool key, uint32_t pic) {
   pkt_end(ib, p);
 }
 
-static void qp_map(Ib* ib) {
+static void qp_map(Ib* ib, const VcnEnc* enc) {
+  uint32_t type = enc->cfg.qpMapType;
+  uint64_t addr = 0u;
+  uint32_t pitch = 0u;
+  if (type != RENCODE_QP_MAP_TYPE_NONE && enc->cfg.qpMapGpuAddr != 0u) {
+    addr = enc->cfg.qpMapGpuAddr;
+    pitch = enc->cfg.qpMapPitch ? enc->cfg.qpMapPitch : blocks_w(&enc->cfg);
+  } else {
+    type = RENCODE_QP_MAP_TYPE_NONE;
+  }
   size_t p = pkt_begin(ib, RENCODE_IB_PARAM_QP_MAP);
-  put(ib, 0u);  // RENCODE_QP_MAP_TYPE_NONE
-  put(ib, 0u);
-  put(ib, 0u);
-  put(ib, 0u);  // qp_map_pitch
+  put(ib, type);
+  put_addr(ib, addr);
+  put(ib, pitch);
+  pkt_end(ib, p);
+}
+
+static void encode_statistics(Ib* ib, const VcnEnc* enc, uint32_t slot) {
+  if (!enc->cfg.encodeStatsEnabled) return;
+  size_t p = pkt_begin(ib, RENCODE_IB_PARAM_ENCODE_STATISTICS);
+  put(ib, RENCODE_STATISTICS_TYPE_0);
+  put_addr(ib, enc->statsBufAddr[slot]);
   pkt_end(ib, p);
 }
 
@@ -679,6 +696,10 @@ VcnEncStatus vcnenc_create(const VcnEncConfig* cfg,
   }
   for (int i = 0; i < VCNENC_MAX_INFLIGHT; i++) {
     enc->feedbackBufAddr[i] = at;
+    at += 0x10000ULL;
+  }
+  for (int i = 0; i < VCNENC_MAX_INFLIGHT; i++) {
+    enc->statsBufAddr[i] = at;
     at += 0x10000ULL;
   }
   enc->rcDirty = true;
@@ -899,7 +920,8 @@ VcnEncStatus vcnenc_submit_frame(VcnEnc* enc, const VcnEncFrameInput* input) {
   bitstream_buffer(&ib, enc, slotIdx);
   feedback_buffer(&ib, enc, slotIdx);
   intra_refresh(&ib, enc, isKeyFrame, n);
-  qp_map(&ib);
+  qp_map(&ib, enc);
+  encode_statistics(&ib, enc, slotIdx);
   input_output_format(&ib, &enc->cfg);
   op(&ib, preset_opcode(enc->cfg.preset));
   op(&ib, RENCODE_IB_OP_ENCODE);
@@ -997,6 +1019,7 @@ bool vcnenc_buffers(const VcnEnc* enc, VcnEncBuffers* out) {
   for (int i = 0; i < VCNENC_MAX_INFLIGHT; i++) {
     out->bitstream[i] = enc->bitstreamBufAddr[i];
     out->feedback[i] = enc->feedbackBufAddr[i];
+    out->stats[i] = enc->statsBufAddr[i];
   }
   out->bitstreamBytes = enc->bitstreamBufBytes;
   out->contextBytes = enc->ctxBytes;
@@ -1070,6 +1093,49 @@ bool vcnenc_hevc_parameter_sets(const VcnEnc* enc, uint8_t* vps, size_t vpsCap,
   *spsLen = vcnenc_hevc_write_sps(&p, sps, spsCap);
   *ppsLen = vcnenc_hevc_write_pps(&p, pps, ppsCap);
   return *vpsLen && *spsLen && *ppsLen;
+}
+
+VcnEncStatus vcnenc_set_qp_map(VcnEnc* enc, uint32_t qpMapType,
+                               uint64_t qpMapGpuAddr, uint32_t qpMapPitch) {
+  if (!enc) return VCNENC_ERR_INVALID_ARG;
+  if (qpMapType != RENCODE_QP_MAP_TYPE_NONE &&
+      qpMapType != RENCODE_QP_MAP_TYPE_DELTA &&
+      qpMapType != RENCODE_QP_MAP_TYPE_MAP_PA) {
+    return VCNENC_ERR_INVALID_ARG;
+  }
+  if (qpMapType != RENCODE_QP_MAP_TYPE_NONE && qpMapGpuAddr == 0u) {
+    return VCNENC_ERR_INVALID_ARG;
+  }
+  enc->cfg.qpMapType = qpMapType;
+  enc->cfg.qpMapGpuAddr = qpMapGpuAddr;
+  enc->cfg.qpMapPitch = qpMapPitch;
+  return VCNENC_OK;
+}
+
+uint32_t vcnenc_qp_map_grid(const VcnEncConfig* cfg, uint32_t* outCols,
+                            uint32_t* outRows, uint32_t* outPitch) {
+  if (!cfg || cfg->width == 0 || cfg->height == 0) return 0u;
+  uint32_t unit = (cfg->codec == VCNENC_CODEC_HEVC) ? 64u : 16u;
+  uint32_t cols = (cfg->width + unit - 1u) / unit;
+  uint32_t rows = (cfg->height + unit - 1u) / unit;
+  uint32_t pitch = cfg->qpMapPitch ? cfg->qpMapPitch : cols;
+  if (outCols) *outCols = cols;
+  if (outRows) *outRows = rows;
+  if (outPitch) *outPitch = pitch;
+  return pitch * rows * (uint32_t)sizeof(uint32_t);
+}
+
+uint32_t vcnenc_stats_buffer_bytes(const VcnEncConfig* cfg) {
+  if (!cfg || cfg->width == 0 || cfg->height == 0) return 0u;
+  uint32_t unit = (cfg->codec == VCNENC_CODEC_HEVC) ? 64u : 16u;
+  uint32_t cols = (cfg->width + unit - 1u) / unit;
+  uint32_t rows = (cfg->height + unit - 1u) / unit;
+  // Matches Vcn3Encoder::configStatsBuffer (0x7ffb086520ac):
+  // HEVC uses 64x64 CTBs with row pitch ((h+63)>>4)&~3; H.264 uses MB*4.
+  uint32_t gridBytes = cols * rows * 4u;
+  uint32_t headerBytes = (uint32_t)sizeof(VcnEncStatsType0);
+  uint32_t total = headerBytes > gridBytes ? headerBytes : gridBytes;
+  return (total + 63u) & ~63u;
 }
 
 VcnLease vcnenc_active_lease(const VcnEnc* enc) {

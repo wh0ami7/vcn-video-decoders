@@ -340,3 +340,28 @@ typedef struct {
 const WidedecBuild* widedec_build(
     const char* uuid);  // NULL if the build was not validated
 extern const uint8_t kWidedecRepl[kWidedecLen];
+
+// ---- wideavc (AMDRadeonVADriver2, AvdCapability::checkCapabilityList) ----
+// Lifts Apple's artificial 4096x2304 H.264 cap to Navi 21 VCN 3.0's hardware
+// 4096x4096 Level 5.2 limit (Linux nv.c: decode & encode MPEG4_AVC 4096x4096),
+// unlocking portrait 4K (2160x3840) and tall 4K H.264 without disabling bounds
+// checks: each `mov reg, [rbx+disp]` (7 B) becomes `mov reg, limit; nop` (7 B).
+//   - decH    (+0xB314): mov r15d, 4096; nop
+//   - decArea (+0xB300): mov r12d, 16777216; nop   (4096 * 4096)
+//   - encH    (+0xB354): mov r11d, 4096; nop
+enum {
+  kWideavcDecFindLen = 30,
+  kWideavcEncFindLen = 31,
+  kWideavcWriteLen = 7,
+};
+typedef struct {
+  const char* macos;
+  const char* uuid;
+  uint8_t decH[kWideavcDecFindLen];
+  uint8_t decA[kWideavcDecFindLen];
+  uint8_t encH[kWideavcEncFindLen];
+} WideavcBuild;
+const WideavcBuild* wideavc_build(const char* uuid);
+extern const uint8_t kWideavcDecHRepl[kWideavcWriteLen];
+extern const uint8_t kWideavcDecARepl[kWideavcWriteLen];
+extern const uint8_t kWideavcEncHRepl[kWideavcWriteLen];

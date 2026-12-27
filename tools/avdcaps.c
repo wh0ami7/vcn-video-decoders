@@ -18,7 +18,60 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <IOKit/IOKitLib.h>
+#include <inttypes.h>
+
 #include "vcndriver.h"
+
+// Read-only AMDAccelVideoContext::getCapabilities (0x103, StructIStructO 0/104)
+// verified on AMDRadeonX6000 24H241 (AMDNavi10VideoContext::getCapabilities).
+static void probe_engine_caps(io_service_t svc) {
+  io_connect_t video = IO_OBJECT_NULL, shared = IO_OBJECT_NULL;
+  kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 6u, &shared);
+  if (kr != KERN_SUCCESS || !shared) {
+    printf("getCapabilities (0x103): IOServiceOpen(shared=6) -> 0x%x\n", kr);
+    return;
+  }
+  kr = IOServiceOpen(svc, mach_task_self(), 3u, &video);
+  if (kr != KERN_SUCCESS || !video) {
+    IOServiceClose(shared);
+    printf("getCapabilities (0x103): IOServiceOpen(video=3) -> 0x%x\n", kr);
+    return;
+  }
+  kr = IOConnectAddClient(video, shared);
+  if (kr != KERN_SUCCESS) {
+    IOServiceClose(video);
+    IOServiceClose(shared);
+    printf("getCapabilities (0x103): IOConnectAddClient -> 0x%x\n", kr);
+    return;
+  }
+  struct {
+    uint64_t vcn0[4];
+    uint64_t vcn1[4];
+    uint64_t reserved[4];
+    uint32_t engineFlags;
+    uint32_t pad;
+  } caps;
+  memset(&caps, 0, sizeof(caps));
+  size_t outSz = sizeof(caps);
+  kr = IOConnectCallStructMethod(video, 0x103u, NULL, 0, &caps, &outSz);
+  IOServiceClose(video);
+  IOServiceClose(shared);
+  if (kr != KERN_SUCCESS) {
+    printf("getCapabilities (0x103): kr=0x%x (outSz=%zu)\n", kr, outSz);
+    return;
+  }
+  printf("getCapabilities (0x103, %zu B):\n", outSz);
+  printf("  VCN0: 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 "\n",
+         caps.vcn0[0], caps.vcn0[1], caps.vcn0[2], caps.vcn0[3]);
+  printf("  VCN1: 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 " 0x%016" PRIx64 "\n",
+         caps.vcn1[0], caps.vcn1[1], caps.vcn1[2], caps.vcn1[3]);
+  // qwords reflect live allocated pixel area / pixel rate (AMDVCNHWEngine::requestCapability).
+  if (!caps.vcn1[0] && !caps.vcn1[1] && !caps.vcn1[2] && !caps.vcn1[3])
+    printf("  VCN1 note: 0 active capacity (or absent if hwInfo+0x88 == 0)\n");
+  printf("  engineFlags (+0x60): 0x%x (%s)\n", caps.engineFlags,
+         (caps.engineFlags & 1u) ? "unified queue" : "legacy 3-ring");
+}
 
 typedef struct {
   uint32_t kind;  // 1 = decode
@@ -150,6 +203,7 @@ int main(int argc, char** argv) {
     printf("encode (kind 0x20): H.264 %ux%u, HEVC %ux%u\n", cap[0x2cd4],
            cap[0x2cd5], cap[0x2cd6], cap[0x2cd7]);
   }
+  probe_engine_caps(svc);
   if (ctx && cap) {
     ctx_round(&s, "as AppleGVA leaves it");
     DriverParam p = {.id = 0xff, .value = 1};

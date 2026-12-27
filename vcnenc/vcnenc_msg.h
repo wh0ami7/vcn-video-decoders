@@ -147,6 +147,40 @@ enum {
   RENCODE_SLICE_HEADER_TEMPLATE_MAX_NUM_INSTRUCTIONS = 16u,
 };
 
+// QP map types (Mesa ac_vcn_enc.h RENCODE_QP_MAP_TYPE_*).
+enum {
+  RENCODE_QP_MAP_TYPE_NONE = 0u,
+  RENCODE_QP_MAP_TYPE_DELTA = 1u,
+  RENCODE_QP_MAP_TYPE_MAP_PA = 4u,
+};
+
+// Encode statistics types (Mesa ac_vcn_enc.h RENCODE_STATISTICS_TYPE_*).
+enum {
+  RENCODE_STATISTICS_TYPE_NONE = 0u,
+  RENCODE_STATISTICS_TYPE_0 = 1u,
+};
+
+// Per-frame Type 0 encode statistics output written by VCN 2/3 firmware
+// (56 bytes, matching Mesa rvcn_encode_stats_type_0_t).
+typedef struct {
+  uint32_t qpFrame;
+  uint32_t qpAvgCtb;
+  uint32_t qpMaxCtb;
+  uint32_t qpMinCtb;
+  uint32_t pixIntra;
+  uint32_t pixInter;
+  uint32_t pixSkip;
+  uint32_t bitcountResidual;
+  uint32_t bitcountAllMinusHeader;
+  uint32_t bitcountMotion;
+  uint32_t bitcountInter;
+  uint32_t bitcountIntra;
+  uint32_t mvXFrame;
+  uint32_t mvYFrame;
+} VcnEncStatsType0;
+
+_Static_assert(sizeof(VcnEncStatsType0) == 56u, "VcnEncStatsType0 size");
+
 // Feedback status values.
 enum {
   RENCODE_FEEDBACK_STATUS_OK = 0u,

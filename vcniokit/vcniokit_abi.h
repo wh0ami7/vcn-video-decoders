@@ -29,13 +29,25 @@ enum {
 // Verified custom selector on AMDAccelVideoContext (custom range 0x100..0x111).
 enum {
   VCNIOKIT_VIDEO_SEL_MIN = 0x100u,
-  VCNIOKIT_VIDEO_SEL_SEND_PM = 0x102u,  // 258: sendPMCommand (verified)
+  VCNIOKIT_VIDEO_SEL_GET_HW_INFO = 0x100u,          // ScalarIStructO 0/280
+  VCNIOKIT_VIDEO_SEL_GET_SURFACE_ACCEL_ID = 0x101u, // ScalarIStructO 0/4
+  VCNIOKIT_VIDEO_SEL_SEND_PM = 0x102u,              // StructIStructO var/var
+  VCNIOKIT_VIDEO_SEL_GET_CAPABILITIES = 0x103u,     // StructIStructO 0/104
+  VCNIOKIT_VIDEO_SEL_NEW_CONTEXT = 0x104u,          // StructIStructO 80/4
+  VCNIOKIT_VIDEO_SEL_REMOVE_CONTEXT = 0x105u,       // StructIStructO 8/0
+  VCNIOKIT_VIDEO_SEL_START_ENGINE = 0x106u,         // StructIStructO 12/0
+  VCNIOKIT_VIDEO_SEL_KERNEL_DEBUG_LOG = 0x111u,     // StructIStructO 520/0
   VCNIOKIT_VIDEO_SEL_MAX = 0x111u,
 };
 
 // Custom selector range on AMDAccelSharedUserClient (0x100..0x117).
+// Verified on AMDRadeonX6000 (24H241, zword).
 enum {
   VCNIOKIT_SHARED_SEL_MIN = 0x100u,
+  VCNIOKIT_SHARED_SEL_CREATE_VCN_CTX = 0x107u,      // StructIStructO 80/4
+  VCNIOKIT_SHARED_SEL_REMOVE_VCN_CTX = 0x108u,      // ScalarIScalarO 1/0
+  VCNIOKIT_SHARED_SEL_SET_STABLE_CLOCK = 0x10Bu,    // StructIStructO 4/16 (entitlement-gated)
+  VCNIOKIT_SHARED_SEL_POWER_FEATURES = 0x10Cu,      // StructIStructO 4/4
   VCNIOKIT_SHARED_SEL_MAX = 0x117u,
 };
 
@@ -43,19 +55,36 @@ enum {
 // injected in host tests without hardcoding unverified selectors.
 typedef struct {
   uint32_t videoSendPm;            // 0x102 (verified)
-  uint32_t videoGetHwInfo;         // 0 = unset/disabled
-  uint32_t videoGetSurfaceAccelId; // 0 = unset/disabled
-  uint32_t sharedCreateVcnCtx;     // 0 = unset/disabled
-  uint32_t sharedRemoveVcnCtx;     // 0 = unset/disabled
+  uint32_t videoGetHwInfo;         // 0x100 (read-only)
+  uint32_t videoGetSurfaceAccelId; // 0x101 (read-only)
+  uint32_t videoGetCapabilities;   // 0x103 (read-only, 104 B)
+  uint32_t sharedCreateVcnCtx;     // 0x107 (0 = disabled by default)
+  uint32_t sharedRemoveVcnCtx;     // 0x108 (0 = disabled by default)
 } VcnIOKitSelectors;
 
+// Read-only safe default: mutating context create/remove stay disabled until
+// explicitly opted in with vcniokit_verified_selectors() + VCNIOKIT_ALLOW_GPU.
 static inline VcnIOKitSelectors vcniokit_default_selectors(void) {
   VcnIOKitSelectors s = {
       .videoSendPm = VCNIOKIT_VIDEO_SEL_SEND_PM,
       .videoGetHwInfo = 0u,
       .videoGetSurfaceAccelId = 0u,
+      .videoGetCapabilities = VCNIOKIT_VIDEO_SEL_GET_CAPABILITIES,
       .sharedCreateVcnCtx = 0u,
       .sharedRemoveVcnCtx = 0u,
+  };
+  return s;
+}
+
+// Full verified selector table for AMDRadeonX6000 (24H241, Navi 21).
+static inline VcnIOKitSelectors vcniokit_verified_selectors(void) {
+  VcnIOKitSelectors s = {
+      .videoSendPm = VCNIOKIT_VIDEO_SEL_SEND_PM,
+      .videoGetHwInfo = VCNIOKIT_VIDEO_SEL_GET_HW_INFO,
+      .videoGetSurfaceAccelId = VCNIOKIT_VIDEO_SEL_GET_SURFACE_ACCEL_ID,
+      .videoGetCapabilities = VCNIOKIT_VIDEO_SEL_GET_CAPABILITIES,
+      .sharedCreateVcnCtx = VCNIOKIT_SHARED_SEL_CREATE_VCN_CTX,
+      .sharedRemoveVcnCtx = VCNIOKIT_SHARED_SEL_REMOVE_VCN_CTX,
   };
   return s;
 }
@@ -77,37 +106,49 @@ typedef struct {
   uint32_t reserved2;      // +0x40
   uint32_t highPriority;   // +0x44: 1 -> pmFlags=4, else pmFlags=1
   uint32_t vclkFloor;      // +0x48: 10 kHz units (applied to VCLK & DCLK)
-  uint32_t reserved3[5];   // +0x4C..0x5F
+  uint32_t reserved3;      // +0x4C..0x4F
 } VcnContextCreateInfo;
 
+// Matches AMDAccelVCNContext::requestCapability (0xbe816a6): writes *rsi = rdi[0x14].
 typedef struct {
-  uint32_t contextId;
-  uint32_t assignedInstance;
-  uint32_t channelMask;
-  uint32_t capabilities;
-  uint64_t driverHandle;
-  uint32_t reserved[4];
+  uint32_t contextId;      // +0x00 (4 B, StructIStructO 80/4)
 } VcnContextReturnInfo;
 
+// Matches AMDNavi10VideoContext::getCapabilities (0xbe820fa): 13 qwords (104 B).
+// vcn0[0..3] from ctx+0x1240, vcn1[0..3] from ctx+0x1248, engineFlags at +0x60
+// (byte +0x2d0 of active VCN engine; VCN1 overwrites VCN0 if present).
+typedef struct {
+  uint64_t vcn0[4];        // +0x00..0x1F
+  uint64_t vcn1[4];        // +0x20..0x3F
+  uint64_t reserved[4];    // +0x40..0x5F
+  uint32_t engineFlags;    // +0x60
+  uint32_t pad;            // +0x64
+} VcnEngineCapabilities;
+
+// Matches AMDAccelVideoContext::getHWInfo (0x100): ScalarIStructO 0/280.
 typedef struct {
   uint32_t pciDeviceId;
   uint32_t vcnIpVersion;
   uint32_t numInstances;
   uint32_t unifiedQueue;
-  uint32_t reserved[12];
+  uint32_t reserved[66];
 } VcnHardwareInfo;
 
+// Matches AMDAccelVideoContext::getIOSurfaceAccelId (0x101): ScalarIStructO 0/4.
 typedef struct {
-  uint32_t iosurfaceId;
   uint32_t accelResourceId;
-  uint64_t gpuVirtualAddress;
-  uint32_t pitchBytes;
-  uint32_t heightAligned;
-  uint32_t reserved[2];
 } VcnIOSurfaceAccelIdInfo;
 
-_Static_assert(sizeof(VcnContextCreateInfo) == 0x60,
-               "VcnContextCreateInfo size");
+_Static_assert(sizeof(VcnContextCreateInfo) == 0x50,
+               "VcnContextCreateInfo size (sVideoContextCreateInfo = 80 B)");
+_Static_assert(sizeof(VcnContextReturnInfo) == 4,
+               "VcnContextReturnInfo size (sVideoContextReturnInfo = 4 B)");
+_Static_assert(sizeof(VcnEngineCapabilities) == 104,
+               "VcnEngineCapabilities size (sAMDHWEngineCapability = 104 B)");
+_Static_assert(sizeof(VcnHardwareInfo) == 280,
+               "VcnHardwareInfo size (getHWInfo = 280 B)");
+_Static_assert(sizeof(VcnIOSurfaceAccelIdInfo) == 4,
+               "VcnIOSurfaceAccelIdInfo size (getIOSurfaceAccelId = 4 B)");
 _Static_assert(__builtin_offsetof(VcnContextCreateInfo, pmClientHandle) == 0x20,
                "pmClientHandle offset");
 _Static_assert(__builtin_offsetof(VcnContextCreateInfo, vcnInstance) == 0x30,

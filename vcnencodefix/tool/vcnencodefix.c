@@ -168,6 +168,13 @@ static struct {
 static struct {
   bool enabled, available;
   char reason[200];
+  const WideavcBuild* build;
+  uint64_t decHSite, decASite, encHSite;
+} gWideavc;
+
+static struct {
+  bool enabled, available;
+  char reason[200];
   const LlrcBuild* build;  // the validated build of all four images
   LlrcSites sites;         // same addresses in every process
   LlrcAppList apps;        // the apps it acts on
@@ -401,6 +408,51 @@ static void locate_widedec(void) {
   }
   gWidedec.site = text->addr + slide + at + kWidedecOff;
   gWidedec.available = true;
+}
+
+static void locate_wideavc(void) {
+  gWideavc.available = false;
+  char uuidStr[40] = "";
+  uint64_t slide = 0, addr = cache_image(kPresetImage, uuidStr, &slide);
+  if (addr == (uint64_t)-1) {
+    snprintf(gWideavc.reason, sizeof(gWideavc.reason), "no dyld shared cache");
+    return;
+  }
+  if (!addr) {
+    snprintf(gWideavc.reason, sizeof(gWideavc.reason),
+             "AMDRadeonVADriver2 is not in the shared cache");
+    return;
+  }
+  gWideavc.build = wideavc_build(uuidStr);
+  if (!gWideavc.build) {
+    snprintf(gWideavc.reason, sizeof(gWideavc.reason),
+             "AMDRadeonVADriver2 build %s is not a validated build", uuidStr);
+    return;
+  }
+  const struct mach_header_64* mh = (const void*)addr;
+  const struct section_64* text = macho_text(mh, 65536, NULL);
+  if (!text) {
+    snprintf(gWideavc.reason, sizeof(gWideavc.reason),
+             "AMDRadeonVADriver2: no __text");
+    return;
+  }
+  size_t ah = 0, aa = 0, ae = 0;
+  size_t mh_ = count_matches((const void*)(text->addr + slide), text->size,
+                             gWideavc.build->decH, kWideavcDecFindLen, &ah);
+  size_t ma_ = count_matches((const void*)(text->addr + slide), text->size,
+                             gWideavc.build->decA, kWideavcDecFindLen, &aa);
+  size_t me_ = count_matches((const void*)(text->addr + slide), text->size,
+                             gWideavc.build->encH, kWideavcEncFindLen, &ae);
+  if (mh_ != 1 || ma_ != 1 || me_ != 1) {
+    snprintf(gWideavc.reason, sizeof(gWideavc.reason),
+             "AMDRadeonVADriver2: wideavc sites found %zu/%zu/%zu, want 1",
+             mh_, ma_, me_);
+    return;
+  }
+  gWideavc.decHSite = text->addr + slide + ah;
+  gWideavc.decASite = text->addr + slide + aa;
+  gWideavc.encHSite = text->addr + slide + ae;
+  gWideavc.available = true;
 }
 
 static void locate_cc(void) {
@@ -1056,6 +1108,87 @@ static int do_widedec(task_t task, bool remove, char* msg, size_t len) {
   return 0;
 }
 
+static State wideavc_one_state(task_t task, uint64_t site, const uint8_t* find,
+                               size_t findLen, const uint8_t* repl) {
+  uint8_t cur[32];
+  if (!rd(task, site, cur, findLen)) return kUnreadable;
+  if (!memcmp(cur, find, findLen)) return kOriginal;
+  if (!memcmp(cur, repl, kWideavcWriteLen) &&
+      !memcmp(cur + kWideavcWriteLen, find + kWideavcWriteLen,
+              findLen - kWideavcWriteLen))
+    return kPatched;
+  return kOther;
+}
+
+static State wideavc_dec_state(task_t task) {
+  State sh = wideavc_one_state(task, gWideavc.decHSite, gWideavc.build->decH,
+                               kWideavcDecFindLen, kWideavcDecHRepl);
+  State sa = wideavc_one_state(task, gWideavc.decASite, gWideavc.build->decA,
+                               kWideavcDecFindLen, kWideavcDecARepl);
+  if (sh == kUnreadable || sa == kUnreadable) return kUnreadable;
+  if (sh == kOriginal && sa == kOriginal) return kOriginal;
+  if (sh == kPatched && sa == kPatched) return kPatched;
+  return kOther;
+}
+
+static State wideavc_enc_state(task_t task) {
+  return wideavc_one_state(task, gWideavc.encHSite, gWideavc.build->encH,
+                           kWideavcEncFindLen, kWideavcEncHRepl);
+}
+
+static int do_wideavc_dec(task_t task, bool remove, char* msg, size_t len) {
+  State st = wideavc_dec_state(task);
+  if (st == kUnreadable) {
+    snprintf(msg, len, "wideavc: not readable yet");
+    return 1;
+  }
+  if (st == kOther) {
+    snprintf(msg, len, "wideavc: %s, left alone", state_str(st));
+    return -1;
+  }
+  if ((remove && st == kOriginal) || (!remove && st == kPatched)) {
+    snprintf(msg, len, "wideavc: already %s", remove ? "original" : "patched");
+    return 0;
+  }
+  Region r[2] = {
+      {gWideavc.decHSite, kWideavcWriteLen,
+       remove ? gWideavc.build->decH : kWideavcDecHRepl, false},
+      {gWideavc.decASite, kWideavcWriteLen,
+       remove ? gWideavc.build->decA : kWideavcDecARepl, false}};
+  char err[160];
+  if (write_regions(task, r, 2, err, sizeof(err)) != 0) {
+    snprintf(msg, len, "wideavc: %s", err);
+    return -1;
+  }
+  snprintf(msg, len, "wideavc: %s", remove ? "restored" : "patched");
+  return 0;
+}
+
+static int do_wideavc_enc(task_t task, bool remove, char* msg, size_t len) {
+  State st = wideavc_enc_state(task);
+  if (st == kUnreadable) {
+    snprintf(msg, len, "wideavc: not readable yet");
+    return 1;
+  }
+  if (st == kOther) {
+    snprintf(msg, len, "wideavc: %s, left alone", state_str(st));
+    return -1;
+  }
+  if ((remove && st == kOriginal) || (!remove && st == kPatched)) {
+    snprintf(msg, len, "wideavc: already %s", remove ? "original" : "patched");
+    return 0;
+  }
+  Region r = {gWideavc.encHSite, kWideavcWriteLen,
+              remove ? gWideavc.build->encH : kWideavcEncHRepl, false};
+  char err[160];
+  if (write_regions(task, &r, 1, err, sizeof(err)) != 0) {
+    snprintf(msg, len, "wideavc: %s", err);
+    return -1;
+  }
+  snprintf(msg, len, "wideavc: %s", remove ? "restored" : "patched");
+  return 0;
+}
+
 // Returns 0 done (or nothing to do), 1 plug-in not loaded or not readable yet,
 // -1 error.
 static int do_wide(task_t task, bool remove, char* msg, size_t len) {
@@ -1604,9 +1737,11 @@ static void setup_llrc(bool on, const char* apps) {
 }
 
 static void setup(bool preset, uint32_t op, bool wide, bool async, bool cc,
-                  bool hevc10, bool widedec) {
+                  bool hevc10, bool widedec, bool wideavc) {
   gWidedec.enabled = widedec;
   locate_widedec();
+  gWideavc.enabled = wideavc;
+  locate_wideavc();
   gPreset.enabled = preset;
   gPreset.op = op;
   gWide.enabled = wide;
@@ -1698,6 +1833,14 @@ static int cmd_status(void) {
         gWidedec.enabled ? "available" : "off      ", gWidedec.site);
   else
     printf("  widedec unavailable  %s\n", gWidedec.reason);
+  if (gWideavc.available)
+    printf(
+        "  wideavc %s    H.264 decode & encode up to 4096x4096 L5.2 "
+        "(driver sites 0x%llx, 0x%llx, 0x%llx)\n",
+        gWideavc.enabled ? "available" : "off      ", gWideavc.decHSite,
+        gWideavc.decASite, gWideavc.encHSite);
+  else
+    printf("  wideavc unavailable  %s\n", gWideavc.reason);
   if (!gLlrc.enabled)
     printf(
         "  llrc    off          low-latency H.264 for chosen apps: not asked "
@@ -1779,6 +1922,10 @@ static int cmd_status(void) {
       printf("%s hevc10 %s", sep, state_str(hevc10_state(task)));
       sep = ";";
     }
+    if (gWideavc.available) {
+      printf("%s wideavc %s", sep, state_str(wideavc_enc_state(task)));
+      sep = ";";
+    }
     if (llrc) {
       bool ours[kLlrcPieces];
       State st = llrc_service_state(task, ours);
@@ -1794,7 +1941,7 @@ static int cmd_status(void) {
   }
   if (!n) printf("  no encoder service running\n");
   free(pids);
-  if (gWidedec.available) {
+  if (gWidedec.available || gWideavc.available) {
     pids = list_decoders(&n);
     for (int i = 0; i < n; i++) {
       task_t task;
@@ -1804,8 +1951,16 @@ static int cmd_status(void) {
                                    : "run with sudo to see its state");
         continue;
       }
-      printf("  decoder service pid %d: widedec %s\n", pids[i],
-             state_str(widedec_state(task)));
+      printf("  decoder service pid %d:", pids[i]);
+      const char* dsep = "";
+      if (gWidedec.available) {
+        printf("%s widedec %s", dsep, state_str(widedec_state(task)));
+        dsep = ";";
+      }
+      if (gWideavc.available) {
+        printf("%s wideavc %s", dsep, state_str(wideavc_dec_state(task)));
+      }
+      printf("\n");
       mach_port_deallocate(mach_task_self(), task);
     }
     if (!n) printf("  no decoder service running\n");
@@ -1859,16 +2014,18 @@ static int cmd_status(void) {
           (gAsync.enabled && gAsync.available) ||
           (gCc.enabled && gCc.available) ||
           (gHevc10.enabled && gHevc10.available) ||
-          (gWidedec.enabled && gWidedec.available) || llrc)
+          (gWidedec.enabled && gWidedec.available) ||
+          (gWideavc.enabled && gWideavc.available) || llrc)
              ? 0
              : 3;
 }
 
 static int cmd_one(pid_t pid, bool remove) {
   if (is_decoder(pid)) {
-    if (!gWidedec.enabled || !gWidedec.available) {
-      fprintf(stderr, "pid %d: widedec: %s\n", pid,
-              gWidedec.enabled ? gWidedec.reason : "off");
+    bool wantDec = gWidedec.enabled && gWidedec.available;
+    bool wantAvc = gWideavc.enabled && gWideavc.available;
+    if (!wantDec && !wantAvc) {
+      fprintf(stderr, "pid %d: widedec/wideavc unavailable or off\n", pid);
       return 1;
     }
     task_t task;
@@ -1880,10 +2037,17 @@ static int cmd_one(pid_t pid, bool remove) {
       return 1;
     }
     char msg[300];
-    int r = do_widedec(task, remove, msg, sizeof(msg));
-    logf_("pid %d (decoder): %s", pid, msg);
+    int df = 0;
+    if (wantDec) {
+      df += do_widedec(task, remove, msg, sizeof(msg)) != 0;
+      logf_("pid %d (decoder): %s", pid, msg);
+    }
+    if (wantAvc) {
+      df += do_wideavc_dec(task, remove, msg, sizeof(msg)) != 0;
+      logf_("pid %d (decoder): %s", pid, msg);
+    }
     mach_port_deallocate(mach_task_self(), task);
-    return r != 0;
+    return df != 0;
   }
   bool agent = is_agent(pid);
   bool llrc = gLlrc.enabled && gLlrc.available;
@@ -1944,6 +2108,10 @@ static int cmd_one(pid_t pid, bool remove) {
   }
   if (gHevc10.enabled && gHevc10.available) {
     fails += do_hevc10(task, remove, msg, sizeof(msg)) != 0;
+    logf_("pid %d: %s", pid, msg);
+  }
+  if (gWideavc.enabled && gWideavc.available) {
+    fails += do_wideavc_enc(task, remove, msg, sizeof(msg)) != 0;
     logf_("pid %d: %s", pid, msg);
   }
   if (llrc) {  // only for a service started for an app on the list
@@ -2021,6 +2189,7 @@ typedef struct {
   bool asyncPending;
   unsigned asyncBusy;  // ticks spent waiting for the encoder to be idle
   bool llrcPending;    // llrc: owner not known yet, or not readable yet
+  bool wideavcEncPending;
 } Svc;
 static unsigned gTick;
 
@@ -2048,7 +2217,8 @@ static void consider(pid_t pid, bool preset, bool wide, bool async, bool hevc10,
   bool known = true;
   pid_t owner = 0;
   if (llrc) app = llrc_service_app(pid, &owner, &known);
-  if (!preset && !wide && !async && !hevc10 && !app) {
+  bool wantWideavcEnc = gWideavc.enabled && gWideavc.available;
+  if (!preset && !wide && !async && !hevc10 && !wantWideavcEnc && !app) {
     gSvc[freeSlot] = (Svc){.pid = pid,
                            .start = st,
                            .presetUntil = gTick + 500,
@@ -2066,7 +2236,7 @@ static void consider(pid_t pid, bool preset, bool wide, bool async, bool hevc10,
     return;
   }
   char line[1024] = "", msg[300];
-  int wr = 0, ar = 0, pr = 0, hr = 0, lr = 0;
+  int wr = 0, ar = 0, pr = 0, hr = 0, lr = 0, avr = 0;
   if (wide) {  // first: the plug-in may already be loaded and about to send a
                // frame
     wr = do_wide(task, false, msg, sizeof(msg));
@@ -2087,6 +2257,11 @@ static void consider(pid_t pid, bool preset, bool wide, bool async, bool hevc10,
     strlcat(line, line[0] ? "; " : "", sizeof(line));
     strlcat(line, msg, sizeof(line));
   }
+  if (wantWideavcEnc) {
+    avr = do_wideavc_enc(task, false, msg, sizeof(msg));
+    strlcat(line, line[0] ? "; " : "", sizeof(line));
+    strlcat(line, msg, sizeof(line));
+  }
   if (app) {
     char one[400];
     lr = do_llrc_service(task, false, msg, sizeof(msg));
@@ -2103,7 +2278,8 @@ static void consider(pid_t pid, bool preset, bool wide, bool async, bool hevc10,
                          .hevc10Pending = hr == 1,
                          .presetUntil = gTick + 500,
                          .asyncPending = ar == 1,
-                         .llrcPending = llrc && (!known || lr == 1)};
+                         .llrcPending = llrc && (!known || lr == 1),
+                         .wideavcEncPending = avr == 1};
 }
 // Processes of the apps on the llrc list: the client half, once each, the
 // first time they are seen (pid and start time). VideoToolbox and
@@ -2287,10 +2463,18 @@ static void consider_decoder(pid_t pid) {
     return;
   }
   char msg[300];
-  int r = do_widedec(task, false, msg, sizeof(msg));
+  int r = (gWidedec.enabled && gWidedec.available)
+              ? do_widedec(task, false, msg, sizeof(msg))
+              : 0;
+  if (r != 1 && gWidedec.enabled && gWidedec.available)
+    logf_("pid %d (decoder): %s", pid, msg);
+  int r2 = (gWideavc.enabled && gWideavc.available)
+               ? do_wideavc_dec(task, false, msg, sizeof(msg))
+               : 0;
+  if (r2 != 1 && gWideavc.enabled && gWideavc.available)
+    logf_("pid %d (decoder): %s", pid, msg);
   mach_port_deallocate(mach_task_self(), task);
-  gDec[freeSlot].pending = r == 1;
-  if (r != 1) logf_("pid %d (decoder): %s", pid, msg);
+  gDec[freeSlot].pending = (r == 1 || r2 == 1);
 }
 static void retry_decoders(unsigned tick) {
   for (int k = 0; k < kMaxDec; k++) {
@@ -2301,11 +2485,16 @@ static void retry_decoders(unsigned tick) {
       continue;
     }
     char msg[300];
-    int r = do_widedec(task, false, msg, sizeof(msg));
+    int r = (gWidedec.enabled && gWidedec.available)
+                ? do_widedec(task, false, msg, sizeof(msg))
+                : 0;
+    int r2 = (gWideavc.enabled && gWideavc.available)
+                 ? do_wideavc_dec(task, false, msg, sizeof(msg))
+                 : 0;
     mach_port_deallocate(mach_task_self(), task);
-    if (r != 1 || tick > gDec[k].until) {
+    if ((r != 1 && r2 != 1) || tick > gDec[k].until) {
       logf_("pid %d (decoder): %s%s", gDec[k].pid, msg,
-            r == 1 ? ", gave up after 5 s" : "");
+            (r == 1 || r2 == 1) ? ", gave up after 5 s" : "");
       gDec[k].pending = false;
     }
   }
@@ -2345,7 +2534,9 @@ static void check_new(unsigned tick, bool preset, bool wide, bool async,
       continue;
     }
     bool svc =
-        (preset || wide || async || hevc10 || llrc) && is_service(gNew[k].pid);
+        (preset || wide || async || hevc10 ||
+         (gWideavc.enabled && gWideavc.available) || llrc) &&
+        is_service(gNew[k].pid);
     bool agent = !svc && cc && is_agent(gNew[k].pid);
     if (svc || agent || (llrc && is_llrc_client(gNew[k].pid))) {
       if (svc)
@@ -2390,7 +2581,9 @@ static int cmd_watch(unsigned intervalMs) {
        async = gAsync.enabled && gAsync.available,
        cc = gCc.enabled && gCc.available,
        hevc10 = gHevc10.enabled && gHevc10.available,
-       widedec = gWidedec.enabled && gWidedec.available,
+       widedec = (gWidedec.enabled && gWidedec.available) ||
+                 (gWideavc.enabled && gWideavc.available),
+       wideavc = gWideavc.enabled && gWideavc.available,
        llrc = gLlrc.enabled && gLlrc.available;
   if (!gPreset.enabled)
     logf_("preset: off");
@@ -2419,8 +2612,15 @@ static int cmd_watch(unsigned intervalMs) {
   if (!gWidedec.enabled)
     logf_("widedec: off");
   else
-    logf_(widedec ? "widedec: active%s" : "widedec: unavailable, %s",
-          widedec ? "" : gWidedec.reason);
+    logf_((gWidedec.enabled && gWidedec.available)
+              ? "widedec: active"
+              : "widedec: unavailable, %s",
+          (gWidedec.enabled && gWidedec.available) ? "" : gWidedec.reason);
+  if (!gWideavc.enabled)
+    logf_("wideavc: off");
+  else
+    logf_(wideavc ? "wideavc: active" : "wideavc: unavailable, %s",
+          wideavc ? "" : gWideavc.reason);
   if (!gLlrc.enabled)
     logf_("llrc: off");
   else if (llrc)
@@ -2486,7 +2686,7 @@ static int cmd_watch(unsigned intervalMs) {
            i++) {  // merge walk: pids in cur but not in prev
         while (j < prevN && prev[j] < cur[i]) j++;
         if (primed && (j >= prevN || prev[j] != cur[i])) {
-          if ((preset || wide || async || hevc10 || llrc) && is_service(cur[i]))
+          if ((preset || wide || async || hevc10 || wideavc || llrc) && is_service(cur[i]))
             consider(cur[i], preset, wide, async, hevc10, llrc);
           else if (widedec && is_decoder(cur[i]))
             consider_decoder(cur[i]);
@@ -2526,7 +2726,7 @@ static int cmd_watch(unsigned intervalMs) {
           gClient[k].pid = 0;
       int sn;
       pid_t* pids;
-      if (preset || wide || async || hevc10 || llrc) {
+      if (preset || wide || async || hevc10 || wideavc || llrc) {
         pids = list_services(&sn);
         for (int i = 0; i < sn; i++)
           consider(pids[i], preset, wide, async, hevc10, llrc);
@@ -2558,12 +2758,13 @@ static int cmd_watch(unsigned intervalMs) {
                  // the plug-in
       if (!gSvc[k].pid || (!gSvc[k].widePending && !gSvc[k].presetPending &&
                            !gSvc[k].hevc10Pending && !gSvc[k].asyncPending &&
-                           !gSvc[k].llrcPending))
+                           !gSvc[k].wideavcEncPending && !gSvc[k].llrcPending))
         continue;
       task_t task;
       if (task_for_pid(mach_task_self(), gSvc[k].pid, &task) != KERN_SUCCESS) {
         gSvc[k].widePending = gSvc[k].presetPending = gSvc[k].hevc10Pending =
-            gSvc[k].asyncPending = gSvc[k].llrcPending = false;
+            gSvc[k].asyncPending = gSvc[k].wideavcEncPending =
+                gSvc[k].llrcPending = false;
         continue;
       }
       if (gSvc[k].llrcPending) {  // the owner, then the writes, for up to 5 s
@@ -2603,6 +2804,15 @@ static int cmd_watch(unsigned intervalMs) {
           logf_("pid %d: %s%s", gSvc[k].pid, msg,
                 hr == 1 ? ", gave up after 5 s" : "");
           gSvc[k].hevc10Pending = false;
+        }
+      }
+      if (gSvc[k].wideavcEncPending) {
+        char msg[300];
+        int avr = do_wideavc_enc(task, false, msg, sizeof(msg));
+        if (avr != 1 || tick > gSvc[k].presetUntil) {
+          logf_("pid %d: %s%s", gSvc[k].pid, msg,
+                avr == 1 ? ", gave up after 5 s" : "");
+          gSvc[k].wideavcEncPending = false;
         }
       }
       if (!gSvc[k].widePending && !gSvc[k].asyncPending) {
@@ -2699,7 +2909,7 @@ static void usage(void) {
           "  vcnencodefix version\n"
           "options: --preset speed|balance|quality (default speed), "
           "--no-preset, --no-wide, --no-async, --no-cc, --no-hevc10, "
-          "--no-widedec,\n"
+          "--no-widedec, --no-wideavc,\n"
           "         --llrc[=apps] (off by default; apps: chrome, discord, "
           "whatsapp or code-signing identifiers, comma-separated; default "
           "%s), --no-llrc\n",
@@ -2726,7 +2936,7 @@ int main(int argc, char** argv) {
     return efi_command(cmd + 4, argv[2]);
   }
   bool preset = true, wide = true, async = true, cc = true, hevc10 = true,
-       widedec = true;
+       widedec = true, wideavc = true;
   bool llrc = false;
   const char* llrcApps = kLlrcDefaultApps;
   uint32_t op = kPresetSpeed;
@@ -2767,6 +2977,8 @@ int main(int argc, char** argv) {
       hevc10 = false;
     else if (!strcmp(argv[i], "--no-widedec"))
       widedec = false;
+    else if (!strcmp(argv[i], "--no-wideavc"))
+      wideavc = false;
     else if (!strcmp(argv[i], "--llrc") || !strncmp(argv[i], "--llrc=", 7)) {
       llrc = true;  // the last of --llrc and --no-llrc counts
       llrcApps = argv[i][6] ? argv[i] + 7 : kLlrcDefaultApps;
@@ -2790,7 +3002,7 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  setup(preset, op, wide, async, cc, hevc10, widedec);
+  setup(preset, op, wide, async, cc, hevc10, widedec, wideavc);
   setup_llrc(llrc, llrcApps);
   if (!strcmp(cmd, "status")) return cmd_status();
   if (!strcmp(cmd, "watch")) {

@@ -68,6 +68,8 @@ const char* vcniokit_accelerator_name(const VcnIOKitClient* client);
 // Query hardware info / IOSurface accel ID (requires matching selector set).
 VcnIOKitStatus vcniokit_get_hw_info(VcnIOKitClient* client,
                                     VcnHardwareInfo* outInfo);
+VcnIOKitStatus vcniokit_get_capabilities(VcnIOKitClient* client,
+                                         VcnEngineCapabilities* outCaps);
 VcnIOKitStatus vcniokit_get_surface_accel_id(VcnIOKitClient* client,
                                              uint32_t iosurfaceId,
                                              VcnIOSurfaceAccelIdInfo* outInfo);

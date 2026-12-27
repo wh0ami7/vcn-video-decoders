@@ -20,30 +20,40 @@ static int mock_call(void* ctx, bool isShared, uint32_t selector,
                      size_t* outSize) {
   MockIOKit* m = (MockIOKit*)ctx;
   m->calls++;
-  if (isShared && selector == 0x110u) {
+  if (isShared && selector == VCNIOKIT_SHARED_SEL_CREATE_VCN_CTX) {
+    assert(inSize == 80u);
     assert(inSize == sizeof(VcnContextCreateInfo));
     memcpy(&m->lastCreate, inBuf, sizeof(m->lastCreate));
     VcnContextReturnInfo* ret = (VcnContextReturnInfo*)outBuf;
-    assert(ret && outSize && *outSize >= sizeof(*ret));
+    assert(ret && outSize && *outSize == 4u);
     memset(ret, 0, sizeof(*ret));
     ret->contextId = ++m->nextCtxId;
-    ret->assignedInstance = m->lastCreate.vcnInstance;
     *outSize = sizeof(*ret);
     return 0;
   }
-  if (isShared && selector == 0x111u) {
+  if (isShared && selector == VCNIOKIT_SHARED_SEL_REMOVE_VCN_CTX) {
     assert(inSize == sizeof(uint32_t));
     memcpy(&m->lastRemovedId, inBuf, sizeof(uint32_t));
     return 0;
   }
-  if (!isShared && selector == 0x105u) {
+  if (!isShared && selector == VCNIOKIT_VIDEO_SEL_GET_HW_INFO) {
     VcnHardwareInfo* hw = (VcnHardwareInfo*)outBuf;
-    assert(hw && outSize && *outSize >= sizeof(*hw));
+    assert(hw && outSize && *outSize == 280u);
     hw->pciDeviceId = 0x73BFu;
     hw->vcnIpVersion = 3u;
     hw->numInstances = 2u;
     hw->unifiedQueue = 1u;
     *outSize = sizeof(*hw);
+    return 0;
+  }
+  if (!isShared && selector == VCNIOKIT_VIDEO_SEL_GET_CAPABILITIES) {
+    VcnEngineCapabilities* caps = (VcnEngineCapabilities*)outBuf;
+    assert(caps && outSize && *outSize == 104u);
+    memset(caps, 0, sizeof(*caps));
+    caps->vcn0[0] = 0x1111222233334444ULL;
+    caps->vcn1[0] = 0x5555666677778888ULL;
+    caps->engineFlags = 0x01u;
+    *outSize = sizeof(*caps);
     return 0;
   }
   return -1;
@@ -178,10 +188,13 @@ static void test_mock_transport_and_guard(void) {
   t.pciDeviceId = 0x73BFu;
   snprintf(t.acceleratorName, sizeof(t.acceleratorName),
            "AMDRadeonX6000_AMDGraphicsAccelerator");
-  t.selectors = vcniokit_default_selectors();
-  t.selectors.videoGetHwInfo = 0x105u;
-  t.selectors.sharedCreateVcnCtx = 0x110u;
-  t.selectors.sharedRemoveVcnCtx = 0x111u;
+  // Default selectors stay read-only (mutating create/remove disabled).
+  VcnIOKitSelectors def = vcniokit_default_selectors();
+  assert(def.videoSendPm == VCNIOKIT_VIDEO_SEL_SEND_PM);
+  assert(def.videoGetCapabilities == VCNIOKIT_VIDEO_SEL_GET_CAPABILITIES);
+  assert(def.sharedCreateVcnCtx == 0u && def.sharedRemoveVcnCtx == 0u);
+
+  t.selectors = vcniokit_verified_selectors();
 
   VcnIOKitClient* c = NULL;
   assert(vcniokit_open_with_transport(&t, &c) == VCNIOKIT_OK);
@@ -189,6 +202,12 @@ static void test_mock_transport_and_guard(void) {
   VcnHardwareInfo hw;
   assert(vcniokit_get_hw_info(c, &hw) == VCNIOKIT_OK);
   assert(hw.pciDeviceId == 0x73BFu && hw.numInstances == 2u);
+
+  VcnEngineCapabilities ecaps;
+  assert(vcniokit_get_capabilities(c, &ecaps) == VCNIOKIT_OK);
+  assert(ecaps.vcn0[0] == 0x1111222233334444ULL);
+  assert(ecaps.vcn1[0] == 0x5555666677778888ULL);
+  assert(ecaps.engineFlags == 0x01u);
 
   // Context creation refused until armed.
   VcnIOKitContext ctx;

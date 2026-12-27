@@ -768,12 +768,86 @@ static void test_heic_tile_encode_and_multipass_vbr(void) {
   CVPixelBufferRelease(tilePb);
 }
 
+static void test_qp_map_and_encode_statistics(void) {
+  VcnEncConfig cfg;
+  vcnenc_config_init(&cfg, VCNENC_CODEC_HEVC, 1920, 1080);
+
+  uint32_t cols = 0, rows = 0, pitch = 0;
+  uint32_t bytes = vcnenc_qp_map_grid(&cfg, &cols, &rows, &pitch);
+  assert(cols == 30u && rows == 17u && pitch == 30u);
+  assert(bytes == 30u * 17u * 4u);
+  assert(vcnenc_stats_buffer_bytes(&cfg) >= sizeof(VcnEncStatsType0));
+  assert(vcnenc_stats_buffer_bytes(&cfg) == 2048u);
+
+  // H.264 uses 16x16 MB grid.
+  VcnEncConfig h264Cfg;
+  vcnenc_config_init(&h264Cfg, VCNENC_CODEC_H264, 1920, 1080);
+  assert(vcnenc_qp_map_grid(&h264Cfg, &cols, &rows, &pitch) == 120u * 68u * 4u);
+  assert(cols == 120u && rows == 68u && pitch == 120u);
+
+  // Default IB: qp_map is zeroed NONE and encode statistics packet is omitted.
+  MockBackend m;
+  memset(&m, 0, sizeof(m));
+  VcnEncBackend be = make_backend(&m, 0x73BFu, false);
+  VcnEnc* enc = NULL;
+  assert(vcnenc_create(&cfg, &be, &enc) == VCNENC_OK);
+  VcnEncFrameInput in;
+  memset(&in, 0, sizeof(in));
+  in.lumaGpuAddr = 0x200000ULL;
+  in.chromaGpuAddr = 0x400000ULL;
+  in.lumaPitchBytes = 1920u;
+  in.chromaPitchBytes = 1920u;
+  in.alignedHeight = 1088u;
+  in.ptsTimescale = 30;
+  in.durValue = 1;
+  in.durTimescale = 30;
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_OK);
+  assert(check_tasks(m.lastIb, m.lastIbLen) == 2);
+  const uint32_t* qpP =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_QP_MAP);
+  assert(qpP && qpP[0] == RENCODE_QP_MAP_TYPE_NONE && qpP[1] == 0u &&
+         qpP[2] == 0u && qpP[3] == 0u);
+  assert(find_ib_param(m.lastIb, m.lastIbLen,
+                       RENCODE_IB_PARAM_ENCODE_STATISTICS) == NULL);
+  VcnEncPacket out;
+  assert(vcnenc_poll_complete(enc, &out) == VCNENC_OK);
+  vcnenc_destroy(enc);
+
+  // Active QP map (DELTA) + Type 0 encode statistics.
+  cfg.qpMapType = RENCODE_QP_MAP_TYPE_DELTA;
+  cfg.qpMapGpuAddr = 0x00000012ABCD0000ULL;
+  cfg.encodeStatsEnabled = true;
+  memset(&m, 0, sizeof(m));
+  assert(vcnenc_create(&cfg, &be, &enc) == VCNENC_OK);
+  VcnEncBuffers bufs;
+  assert(vcnenc_buffers(enc, &bufs));
+  assert(bufs.stats[0] != 0u && bufs.stats[1] != bufs.stats[0]);
+  assert(vcnenc_submit_frame(enc, &in) == VCNENC_OK);
+  assert(check_tasks(m.lastIb, m.lastIbLen) == 2);
+  qpP = find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_QP_MAP);
+  assert(qpP && qpP[0] == RENCODE_QP_MAP_TYPE_DELTA);
+  assert(qpP[1] == 0x00000012u && qpP[2] == 0xABCD0000u && qpP[3] == 30u);
+  const uint32_t* stP =
+      find_ib_param(m.lastIb, m.lastIbLen, RENCODE_IB_PARAM_ENCODE_STATISTICS);
+  assert(stP && stP[0] == RENCODE_STATISTICS_TYPE_0);
+  assert(stP[1] == (uint32_t)(bufs.stats[0] >> 32));
+  assert(stP[2] == (uint32_t)(bufs.stats[0] & 0xFFFFFFFFu));
+  // Runtime reject invalid / null-address QP map.
+  assert(vcnenc_set_qp_map(enc, RENCODE_QP_MAP_TYPE_DELTA, 0u, 0u) ==
+         VCNENC_ERR_INVALID_ARG);
+  assert(vcnenc_set_qp_map(enc, 99u, 0x1000ULL, 0u) == VCNENC_ERR_INVALID_ARG);
+  assert(vcnenc_set_qp_map(enc, RENCODE_QP_MAP_TYPE_NONE, 0u, 0u) == VCNENC_OK);
+  assert(vcnenc_poll_complete(enc, &out) == VCNENC_OK);
+  vcnenc_destroy(enc);
+}
+
 int main(void) {
   test_h264_llrc_and_dynamic_rc();
   test_hevc10_gt4k_and_wake_recovery();
   test_vt_plugin_lifecycle();
   test_h264_vt_samples();
   test_heic_tile_encode_and_multipass_vbr();
+  test_qp_map_and_encode_statistics();
   printf("PASS vcnenc_test\n");
   return 0;
 }

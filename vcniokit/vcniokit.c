@@ -205,22 +205,35 @@ VcnIOKitStatus vcniokit_get_hw_info(VcnIOKitClient* client,
   return kr == 0 ? VCNIOKIT_OK : VCNIOKIT_ERR_IOKIT;
 }
 
+VcnIOKitStatus vcniokit_get_capabilities(VcnIOKitClient* client,
+                                         VcnEngineCapabilities* outCaps) {
+  if (!client || !outCaps) return VCNIOKIT_ERR_INVALID_ARG;
+  if (!client->transport.selectors.videoGetCapabilities)
+    return VCNIOKIT_ERR_SELECTOR_UNSET;
+  size_t outSize = sizeof(*outCaps);
+  memset(outCaps, 0, sizeof(*outCaps));
+  int kr = client->transport.call(
+      client->transport.ctx, false,
+      client->transport.selectors.videoGetCapabilities, NULL, 0, outCaps,
+      &outSize);
+  return (kr == 0 && outSize == sizeof(*outCaps)) ? VCNIOKIT_OK
+                                                  : VCNIOKIT_ERR_IOKIT;
+}
+
 VcnIOKitStatus vcniokit_get_surface_accel_id(VcnIOKitClient* client,
                                              uint32_t iosurfaceId,
                                              VcnIOSurfaceAccelIdInfo* outInfo) {
   if (!client || !outInfo || iosurfaceId == 0) return VCNIOKIT_ERR_INVALID_ARG;
   if (!client->transport.selectors.videoGetSurfaceAccelId)
     return VCNIOKIT_ERR_SELECTOR_UNSET;
-  VcnIOSurfaceAccelIdInfo req;
-  memset(&req, 0, sizeof(req));
-  req.iosurfaceId = iosurfaceId;
   size_t outSize = sizeof(*outInfo);
   memset(outInfo, 0, sizeof(*outInfo));
   int kr = client->transport.call(
       client->transport.ctx, false,
-      client->transport.selectors.videoGetSurfaceAccelId, &req, sizeof(req),
-      outInfo, &outSize);
-  return kr == 0 ? VCNIOKIT_OK : VCNIOKIT_ERR_IOKIT;
+      client->transport.selectors.videoGetSurfaceAccelId, &iosurfaceId,
+      sizeof(iosurfaceId), outInfo, &outSize);
+  return (kr == 0 && outSize == sizeof(*outInfo)) ? VCNIOKIT_OK
+                                                  : VCNIOKIT_ERR_IOKIT;
 }
 
 VcnIOKitStatus vcniokit_create_context(VcnIOKitClient* client,

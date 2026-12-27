@@ -91,6 +91,14 @@ typedef struct {
   // picture, so no picture is much larger than the others (lower latency on a
   // constant-bitrate link). 0 = off.
   uint32_t intraRefreshFrames;
+  // Optional ROI / delta QP map (RENCODE_IB_PARAM_QP_MAP 0x14).
+  // qpMapType == 0 (RENCODE_QP_MAP_TYPE_NONE) keeps default IB unchanged.
+  uint32_t qpMapType;
+  uint64_t qpMapGpuAddr;     // 32-bit per coding unit (CTB=64 px, MB=16 px)
+  uint32_t qpMapPitch;       // units per row (0 -> coded width in units)
+  // Optional per-frame firmware statistics (RENCODE_IB_PARAM_ENCODE_STATISTICS 0x19).
+  // false keeps default IB unchanged for word-exact Mesa oracle parity.
+  bool encodeStatsEnabled;
 } VcnEncConfig;
 
 typedef struct {
@@ -158,7 +166,17 @@ VcnEncStatus vcnenc_set_framerate(VcnEnc* enc, uint32_t fpsNum,
 VcnEncStatus vcnenc_set_preset(VcnEnc* enc, VcnEncPreset preset);
 VcnEncStatus vcnenc_set_gop_length(VcnEnc* enc, uint32_t gopLength);
 VcnEncStatus vcnenc_set_qp(VcnEnc* enc, uint32_t qpI, uint32_t qpP);
+VcnEncStatus vcnenc_set_qp_map(VcnEnc* enc, uint32_t qpMapType,
+                               uint64_t qpMapGpuAddr, uint32_t qpMapPitch);
 VcnEncStatus vcnenc_set_multipass_phase(VcnEnc* enc, VcnEncMultiPassPhase phase);
+
+// Coding-unit grid dimensions for legacy VCN 2/3 QP maps (1 uint32 per unit:
+// 64x64 CTB for HEVC, 16x16 MB for H.264). Returns buffer bytes required.
+uint32_t vcnenc_qp_map_grid(const VcnEncConfig* cfg, uint32_t* outCols,
+                            uint32_t* outRows, uint32_t* outPitch);
+// Bytes required for per-frame encode statistics buffer (at least 56 B Type 0;
+// aligns CTB/MB row pitch matching AMDRadeonVADriver2 Vcn3Encoder::configStatsBuffer).
+uint32_t vcnenc_stats_buffer_bytes(const VcnEncConfig* cfg);
 void vcnenc_packet_to_pass1_record(const VcnEncPacket* pkt,
                                    VcnEncPass1Record* outRec);
 
@@ -182,6 +200,7 @@ uint32_t vcnenc_context_buffer_bytes(const VcnEnc* enc);
 typedef struct {
   uint64_t session, context;
   uint64_t bitstream[VCNENC_MAX_INFLIGHT], feedback[VCNENC_MAX_INFLIGHT];
+  uint64_t stats[VCNENC_MAX_INFLIGHT];
   uint32_t bitstreamBytes, contextBytes;
   uint8_t level;  // H.264 level_idc or HEVC general_level_idc
 } VcnEncBuffers;
